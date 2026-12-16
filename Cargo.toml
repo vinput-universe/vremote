@@ -46,3 +46,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vremote-core = { path = "crates/vremote-core" }
 vremote-dbus = { path = "crates/vremote-dbus" }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

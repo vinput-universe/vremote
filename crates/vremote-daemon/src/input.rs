@@ -14,12 +14,17 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 use vremote_core::gesture::{GestureEvent, GestureFsm, GestureTiming};
 use vremote_core::profile::{
-    Action, Binding, BusType, DeviceFingerprint, InstanceId, Profile, select_best_profile,
+    Action, Binding, BusType, DeviceFingerprint, GestureKind, InstanceId, Profile,
+    select_best_profile,
 };
+use vremote_dbus::ButtonEventPayload;
+
+use crate::state::DaemonState;
 
 /// Periodically scan `/dev/input/event*` for matching remotes and spawn per-node workers.
 pub async fn run_input_manager(
     profiles: Arc<Vec<Profile>>,
+    daemon_state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let uinput = match create_virtual_keyboard() {
@@ -38,6 +43,7 @@ pub async fn run_input_manager(
             &profiles,
             &active_paths,
             uinput.as_ref(),
+            &daemon_state,
             &shutdown_rx,
             &mut permission_warned,
         )
@@ -60,6 +66,7 @@ async fn scan_evdev_nodes(
     profiles: &Arc<Vec<Profile>>,
     active_paths: &Arc<Mutex<HashSet<PathBuf>>>,
     uinput: Option<&Arc<Mutex<VirtualDevice>>>,
+    daemon_state: &Arc<DaemonState>,
     shutdown_rx: &watch::Receiver<bool>,
     permission_warned: &mut bool,
 ) {
@@ -100,6 +107,7 @@ async fn scan_evdev_nodes(
         active_paths.lock().await.insert(path.clone());
         let active_paths_clone = Arc::clone(active_paths);
         let uinput_clone = uinput.map(Arc::clone);
+        let daemon_state_clone = Arc::clone(daemon_state);
         let shutdown_clone = shutdown_rx.clone();
 
         tokio::spawn(async move {
@@ -109,6 +117,7 @@ async fn scan_evdev_nodes(
                 instance_id,
                 profile,
                 uinput_clone,
+                daemon_state_clone,
                 shutdown_clone,
             )
             .await;
@@ -171,12 +180,13 @@ fn try_grab_device(
     profile: &Profile,
     instance_id: &InstanceId,
     path: &std::path::Path,
-) {
+) -> bool {
     if !profile.input.grab {
-        return;
+        return false;
     }
     if let Err(err) = dev.grab() {
         warn!(instance = %instance_id, path = %path.display(), "EVIOCGRAB failed: {err}");
+        false
     } else {
         info!(
             instance = %instance_id,
@@ -184,6 +194,7 @@ fn try_grab_device(
             path = %path.display(),
             "Grabbed evdev remote"
         );
+        true
     }
 }
 
@@ -193,9 +204,11 @@ async fn run_evdev_device(
     instance_id: InstanceId,
     profile: Profile,
     uinput: Option<Arc<Mutex<VirtualDevice>>>,
+    daemon_state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    try_grab_device(&mut dev, &profile, &instance_id, &path);
+    let grabbed = try_grab_device(&mut dev, &profile, &instance_id, &path);
+    daemon_state.set_evdev_grabbed(&instance_id, &profile.meta.id, grabbed);
 
     let key_map: HashMap<KeyCode, String> = profile
         .input
@@ -216,6 +229,7 @@ async fn run_evdev_device(
         Ok(s) => s,
         Err(err) => {
             warn!(instance = %instance_id, "Failed to create async evdev stream: {err}");
+            daemon_state.set_evdev_grabbed(&instance_id, &profile.meta.id, false);
             return;
         }
     };
@@ -235,8 +249,9 @@ async fn run_evdev_device(
                 }
             }
             () = tokio::time::sleep(sleep_dur) => {
-                let events = fsm.poll_timeouts(elapsed_ms(epoch));
-                dispatch_gestures(&events, &profile.input.bindings, &instance_id, uinput.as_ref()).await;
+                let ts = elapsed_ms(epoch);
+                let events = fsm.poll_timeouts(ts);
+                dispatch_gestures(&events, &profile.input.bindings, &instance_id, &daemon_state, ts, uinput.as_ref()).await;
             }
             maybe_evt = stream.next_event() => {
                 match maybe_evt {
@@ -248,6 +263,7 @@ async fn run_evdev_device(
                             epoch,
                             &profile.input.bindings,
                             &instance_id,
+                            &daemon_state,
                             uinput.as_ref(),
                         )
                         .await;
@@ -260,8 +276,11 @@ async fn run_evdev_device(
             }
         }
     }
+
+    daemon_state.set_evdev_grabbed(&instance_id, &profile.meta.id, false);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_evdev_event(
     evt: InputEvent,
     key_map: &HashMap<KeyCode, String>,
@@ -269,6 +288,7 @@ async fn handle_evdev_event(
     epoch: Instant,
     bindings: &[Binding],
     instance_id: &InstanceId,
+    daemon_state: &Arc<DaemonState>,
     uinput: Option<&Arc<Mutex<VirtualDevice>>>,
 ) {
     let EventSummary::Key(_, code, val) = evt.destructure() else {
@@ -278,32 +298,71 @@ async fn handle_evdev_event(
         return; // ignore kernel auto-repeat
     }
     let down = val == 1;
-    if let Some(btn_id) = key_map.get(&code) {
-        debug!(instance = %instance_id, button = btn_id, down, "Button event");
-        let events = fsm.on_button(btn_id, down, elapsed_ms(epoch));
-        dispatch_gestures(&events, bindings, instance_id, uinput).await;
-    } else {
+    let ts = elapsed_ms(epoch);
+    let raw_code = format!("{code:?}");
+    let btn_id = key_map.get(&code).cloned().unwrap_or_default();
+
+    daemon_state.emit_button_event(ButtonEventPayload {
+        instance_id: instance_id.as_str().to_owned(),
+        button_id: btn_id.clone(),
+        raw_code,
+        phase: if down { "down".into() } else { "up".into() },
+        gesture: String::new(),
+        target: btn_id.clone(),
+        timestamp_ms: ts,
+    });
+
+    if btn_id.is_empty() {
         debug!(instance = %instance_id, ?code, down, "Unmapped evdev key");
+        return;
     }
+
+    debug!(instance = %instance_id, button = %btn_id, down, "Button event");
+    let events = fsm.on_button(&btn_id, down, ts);
+    dispatch_gestures(&events, bindings, instance_id, daemon_state, ts, uinput).await;
 }
 
 fn elapsed_ms(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+const fn gesture_str(kind: GestureKind) -> &'static str {
+    match kind {
+        GestureKind::Tap => "tap",
+        GestureKind::DoubleTap => "double_tap",
+        GestureKind::Hold => "hold",
+    }
+}
+
 async fn dispatch_gestures(
     events: &[GestureEvent],
     bindings: &[Binding],
     instance_id: &InstanceId,
+    daemon_state: &Arc<DaemonState>,
+    timestamp_ms: u64,
     uinput: Option<&Arc<Mutex<VirtualDevice>>>,
 ) {
+    let learning = daemon_state.is_learning(instance_id);
     for evt in events {
         info!(
             instance = %instance_id,
             target = %evt.target,
             gesture = ?evt.kind,
+            learning,
             "Gesture triggered"
         );
+        daemon_state.emit_button_event(ButtonEventPayload {
+            instance_id: instance_id.as_str().to_owned(),
+            button_id: evt.target.clone(),
+            raw_code: String::new(),
+            phase: "gesture".into(),
+            gesture: gesture_str(evt.kind).into(),
+            target: evt.target.clone(),
+            timestamp_ms,
+        });
+        if learning {
+            continue;
+        }
         for binding in bindings {
             if binding.on == evt.target && binding.gesture == evt.kind {
                 execute_action(&binding.action, uinput).await;

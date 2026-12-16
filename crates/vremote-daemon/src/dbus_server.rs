@@ -1,0 +1,187 @@
+//! Session D-Bus service (`org.vremote.Daemon` / `/org/vremote/Daemon`).
+
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, watch};
+use tracing::{info, warn};
+use vremote_dbus::{BUS_NAME, ButtonEventPayload, DaemonStatus, OBJECT_PATH, RemoteInstanceInfo};
+use zbus::connection::Builder;
+use zbus::object_server::SignalEmitter;
+use zbus::{fdo, interface};
+
+use crate::state::{DaemonEvent, DaemonState};
+
+struct VremoteDbusService {
+    state: Arc<DaemonState>,
+}
+
+#[interface(name = "org.vremote.Daemon")]
+impl VremoteDbusService {
+    fn get_status(&self) -> DaemonStatus {
+        self.state.status_snapshot()
+    }
+
+    fn list_instances(&self) -> Vec<RemoteInstanceInfo> {
+        self.state.list_instances()
+    }
+
+    #[allow(clippy::unused_self)]
+    fn reload_config(&self) {
+        info!("D-Bus ReloadConfig requested");
+    }
+
+    fn set_learn_mode(&self, instance_id: &str, enabled: bool) {
+        info!(instance_id, enabled, "D-Bus SetLearnMode");
+        self.state.set_learn_mode(instance_id, enabled);
+    }
+
+    fn set_mic_active(&self, instance_id: &str, active: bool) -> fdo::Result<()> {
+        info!(instance_id, active, "D-Bus SetMicActive");
+        let exists = self
+            .state
+            .list_instances()
+            .iter()
+            .any(|i| i.instance_id == instance_id);
+        if !exists {
+            return Err(fdo::Error::Failed(format!(
+                "instance not found: {instance_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn set_instance_profile(&self, instance_id: &str, profile_id: &str) -> fdo::Result<()> {
+        info!(instance_id, profile_id, "D-Bus SetInstanceProfile");
+        if self.state.set_instance_profile(instance_id, profile_id) {
+            Ok(())
+        } else {
+            Err(fdo::Error::Failed(format!(
+                "instance not found: {instance_id}"
+            )))
+        }
+    }
+
+    fn set_instance_gain(&self, instance_id: &str, gain_db: f64) -> fdo::Result<()> {
+        info!(instance_id, gain_db, "D-Bus SetInstanceGain");
+        if self.state.set_instance_gain(instance_id, gain_db) {
+            Ok(())
+        } else {
+            Err(fdo::Error::Failed(format!(
+                "instance not found: {instance_id}"
+            )))
+        }
+    }
+
+    #[zbus(signal)]
+    async fn status_changed(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn instance_changed(
+        emitter: &SignalEmitter<'_>,
+        info: RemoteInstanceInfo,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn button_event(
+        emitter: &SignalEmitter<'_>,
+        event: ButtonEventPayload,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn audio_level(
+        emitter: &SignalEmitter<'_>,
+        instance_id: &str,
+        active: bool,
+        rms_db: f64,
+    ) -> zbus::Result<()>;
+}
+
+/// Serve `org.vremote.Daemon` on the Session D-Bus until shutdown.
+pub async fn run_dbus_server(state: Arc<DaemonState>, mut shutdown_rx: watch::Receiver<bool>) {
+    let service = VremoteDbusService {
+        state: Arc::clone(&state),
+    };
+
+    let connection = match Builder::session()
+        .and_then(|b| b.name(BUS_NAME))
+        .and_then(|b| b.serve_at(OBJECT_PATH, service))
+    {
+        Ok(builder) => match builder.build().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                warn!("Failed to start Session D-Bus server {BUS_NAME}: {err}");
+                return;
+            }
+        },
+        Err(err) => {
+            warn!("Failed to configure Session D-Bus server {BUS_NAME}: {err}");
+            return;
+        }
+    };
+
+    info!(
+        bus = BUS_NAME,
+        path = OBJECT_PATH,
+        "Session D-Bus server ready"
+    );
+
+    let Ok(iface_ref) = connection
+        .object_server()
+        .interface::<_, VremoteDbusService>(OBJECT_PATH)
+        .await
+    else {
+        warn!("Failed to obtain D-Bus interface reference for signal emission");
+        return;
+    };
+
+    let mut events_rx = state.subscribe();
+    pump_dbus_signals(iface_ref.signal_emitter(), &mut events_rx, &mut shutdown_rx).await;
+
+    info!("Session D-Bus server stopped");
+}
+
+async fn pump_dbus_signals(
+    emitter: &SignalEmitter<'_>,
+    events_rx: &mut broadcast::Receiver<DaemonEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            evt = events_rx.recv() => {
+                match evt {
+                    Ok(daemon_evt) => emit_signal(emitter, daemon_evt).await,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "D-Bus signal emitter lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn emit_signal(emitter: &SignalEmitter<'_>, evt: DaemonEvent) {
+    let result = match evt {
+        DaemonEvent::StatusChanged(status) => {
+            VremoteDbusService::status_changed(emitter, &status).await
+        }
+        DaemonEvent::InstanceChanged(info) => {
+            VremoteDbusService::instance_changed(emitter, info).await
+        }
+        DaemonEvent::ButtonEvent(event) => VremoteDbusService::button_event(emitter, event).await,
+        DaemonEvent::AudioLevel {
+            instance_id,
+            active,
+            rms_db,
+        } => VremoteDbusService::audio_level(emitter, &instance_id, active, rms_db).await,
+    };
+
+    if let Err(err) = result {
+        warn!("Failed to emit D-Bus signal: {err}");
+    }
+}

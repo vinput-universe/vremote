@@ -17,8 +17,10 @@ use vremote_core::profile::{
     BusType, CodecConfig, DeviceFingerprint, InstanceId, MicTriggerMode, Profile, TransportConfig,
     select_best_profile,
 };
+use vremote_dbus::RemoteInstanceInfo;
 
 use crate::pipewire_mic::VirtualMicWriter;
+use crate::state::{DaemonState, mic_trigger_str};
 
 const DIS_SERVICE_UUID: Uuid = Uuid::from_u128(0x0000_180a_0000_1000_8000_0080_5f9b_34fb);
 const DIS_MODEL_NUMBER_UUID: Uuid = Uuid::from_u128(0x0000_2a24_0000_1000_8000_0080_5f9b_34fb);
@@ -40,6 +42,7 @@ const CODEC_ADPCM_16K: u16 = 0x0002;
 pub async fn run_ble_manager(
     profiles: Arc<Vec<Profile>>,
     mic: Arc<VirtualMicWriter>,
+    daemon_state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let session = match Session::new().await {
@@ -64,7 +67,15 @@ pub async fn run_ble_manager(
 
     if let Ok(addrs) = adapter.device_addresses().await {
         for addr in addrs {
-            spawn_device_watcher(&adapter, addr, &mut tracked, &profiles, &mic, &shutdown_rx);
+            spawn_device_watcher(
+                &adapter,
+                addr,
+                &mut tracked,
+                &profiles,
+                &mic,
+                &daemon_state,
+                &shutdown_rx,
+            );
         }
     }
 
@@ -79,6 +90,7 @@ pub async fn run_ble_manager(
         &mut tracked,
         &profiles,
         &mic,
+        &daemon_state,
         &mut shutdown_rx,
     )
     .await;
@@ -92,6 +104,7 @@ async fn pump_adapter_events<S>(
     tracked: &mut HashSet<Address>,
     profiles: &Arc<Vec<Profile>>,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) where
     S: futures::Stream<Item = AdapterEvent>,
@@ -107,7 +120,15 @@ async fn pump_adapter_events<S>(
             maybe_evt = events.next() => {
                 match maybe_evt {
                     Some(AdapterEvent::DeviceAdded(addr)) => {
-                        spawn_device_watcher(adapter, addr, tracked, profiles, mic, shutdown_rx);
+                        spawn_device_watcher(
+                            adapter,
+                            addr,
+                            tracked,
+                            profiles,
+                            mic,
+                            daemon_state,
+                            shutdown_rx,
+                        );
                     }
                     Some(AdapterEvent::DeviceRemoved(addr)) => {
                         tracked.remove(&addr);
@@ -126,6 +147,7 @@ fn spawn_device_watcher(
     tracked: &mut HashSet<Address>,
     profiles: &Arc<Vec<Profile>>,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
     if !tracked.insert(addr) {
@@ -139,10 +161,11 @@ fn spawn_device_watcher(
 
     let profiles = Arc::clone(profiles);
     let mic = Arc::clone(mic);
+    let daemon_state = Arc::clone(daemon_state);
     let shutdown_rx = shutdown_rx.clone();
 
     tokio::spawn(async move {
-        watch_device_lifecycle(device, profiles, mic, shutdown_rx).await;
+        watch_device_lifecycle(device, profiles, mic, daemon_state, shutdown_rx).await;
     });
 }
 
@@ -150,6 +173,7 @@ async fn watch_device_lifecycle(
     device: Device,
     profiles: Arc<Vec<Profile>>,
     mic: Arc<VirtualMicWriter>,
+    daemon_state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let addr = device.address();
@@ -163,7 +187,7 @@ async fn watch_device_lifecycle(
 
         if connected
             && resolved
-            && let Some((instance_id, profile)) = match_ble_device(&device, &profiles).await
+            && let Some((instance_id, profile, info)) = match_ble_device(&device, &profiles).await
             && let TransportConfig::Atvv {
                 tx_uuid,
                 rx_uuid,
@@ -175,6 +199,7 @@ async fn watch_device_lifecycle(
                 profile = %profile.meta.id,
                 "Matched BLE ATVV remote"
             );
+            daemon_state.upsert_instance(info);
             let result = run_atvv_session(
                 &device,
                 &instance_id,
@@ -183,10 +208,16 @@ async fn watch_device_lifecycle(
                 rx_uuid,
                 ctl_uuid,
                 &mic,
+                &daemon_state,
                 &mut shutdown_rx,
             )
             .await;
             mic.release(&instance_id);
+            daemon_state.update_instance(&instance_id, |i| {
+                i.connected = false;
+                i.active_audio = false;
+            });
+            daemon_state.emit_audio_level(&instance_id, false, -96.0);
             if let Err(err) = result {
                 warn!(instance = %instance_id, "ATVV session ended: {err}");
             }
@@ -228,7 +259,10 @@ async fn wait_for_reconnect(device: &Device, shutdown_rx: &mut watch::Receiver<b
     }
 }
 
-async fn match_ble_device(device: &Device, profiles: &[Profile]) -> Option<(InstanceId, Profile)> {
+async fn match_ble_device(
+    device: &Device,
+    profiles: &[Profile],
+) -> Option<(InstanceId, Profile, RemoteInstanceInfo)> {
     let uuids: Vec<String> = device
         .uuids()
         .await
@@ -252,14 +286,20 @@ async fn match_ble_device(device: &Device, profiles: &[Profile]) -> Option<(Inst
 
     let name = device.name().await.ok().flatten();
     let model_number = read_dis_model_number(device).await;
+    let battery = device
+        .battery_percentage()
+        .await
+        .ok()
+        .flatten()
+        .map_or(-1_i16, i16::from);
 
     let fp = DeviceFingerprint {
         bus: BusType::Bluetooth,
         bustype: "0005".into(),
         vid: vid.clone(),
         pid: pid.clone(),
-        version,
-        model_number,
+        version: version.clone(),
+        model_number: model_number.clone(),
         name,
         service_uuids: uuids,
     };
@@ -267,7 +307,23 @@ async fn match_ble_device(device: &Device, profiles: &[Profile]) -> Option<(Inst
     let matched = select_best_profile(profiles, &fp)?;
     let uniq = device.address().to_string();
     let instance_id = InstanceId::new(BusType::Bluetooth, &vid, &pid, &uniq);
-    Some((instance_id, matched.clone()))
+    let info = RemoteInstanceInfo {
+        instance_id: instance_id.as_str().to_owned(),
+        profile_id: matched.meta.id.clone(),
+        profile_overridden: false,
+        bus: BusType::Bluetooth.to_string(),
+        vid,
+        pid,
+        version: version.unwrap_or_default(),
+        model_number: model_number.unwrap_or_default(),
+        connected: true,
+        evdev_grabbed: false,
+        active_audio: false,
+        battery,
+        gain_db: f64::from(matched.audio.default_gain_db),
+        mic_trigger: mic_trigger_str(matched.audio.mic_trigger).into(),
+    };
+    Some((instance_id, matched.clone(), info))
 }
 
 async fn read_dis_model_number(device: &Device) -> Option<String> {
@@ -315,6 +371,7 @@ async fn run_atvv_session(
     rx_uuid_str: &str,
     ctl_uuid_str: &str,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
     let tx_uuid = Uuid::parse_str(tx_uuid_str).map_err(|e| format!("invalid tx_uuid: {e}"))?;
@@ -370,13 +427,13 @@ async fn run_atvv_session(
                 let Some(pkt) = ctl_pkt else {
                     break;
                 };
-                handle_ctl_packet(&pkt, &tx_ch, instance_id, profile, mic, &mut state).await;
+                handle_ctl_packet(&pkt, &tx_ch, instance_id, profile, mic, daemon_state, &mut state).await;
             }
             rx_pkt = rx_stream.next() => {
                 let Some(pkt) = rx_pkt else {
                     break;
                 };
-                handle_rx_packet(&pkt, instance_id, profile, mic, &mut state);
+                handle_rx_packet(&pkt, instance_id, profile, mic, daemon_state, &mut state);
             }
         }
     }
@@ -423,12 +480,14 @@ async fn find_atvv_chars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ctl_packet(
     pkt: &[u8],
     tx_ch: &Characteristic,
     instance_id: &InstanceId,
     profile: &Profile,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     state: &mut AtvvSessionState,
 ) {
     let Some(&cmd) = pkt.first() else {
@@ -437,7 +496,9 @@ async fn handle_ctl_packet(
 
     match cmd {
         CTL_GET_CAPS_RESP => handle_caps_resp(pkt, instance_id, state),
-        CTL_START_SEARCH => handle_start_search(tx_ch, instance_id, profile, mic, state).await,
+        CTL_START_SEARCH => {
+            handle_start_search(tx_ch, instance_id, profile, mic, daemon_state, state).await;
+        }
         CTL_AUDIO_START => {
             if mic.acquire(instance_id) {
                 info!(instance = %instance_id, "ATVV AUDIO_START (mic acquired)");
@@ -445,6 +506,7 @@ async fn handle_ctl_packet(
                 state.rx_accum.clear();
                 state.decoder.reset(0, 0);
                 state.frame_count = 0;
+                daemon_state.update_instance(instance_id, |i| i.active_audio = true);
             } else {
                 warn!(instance = %instance_id, "ATVV AUDIO_START ignored: virtual mic busy");
             }
@@ -454,11 +516,15 @@ async fn handle_ctl_packet(
             state.mic_active = false;
             state.rx_accum.clear();
             mic.release(instance_id);
+            daemon_state.update_instance(instance_id, |i| i.active_audio = false);
+            daemon_state.emit_audio_level(instance_id, false, -96.0);
         }
         CTL_MIC_OPEN_ERROR => {
             warn!(instance = %instance_id, raw = ?pkt, "ATVV MIC_OPEN_ERROR");
             state.mic_active = false;
             mic.release(instance_id);
+            daemon_state.update_instance(instance_id, |i| i.active_audio = false);
+            daemon_state.emit_audio_level(instance_id, false, -96.0);
         }
         other => {
             debug!(instance = %instance_id, cmd = format!("0x{other:02x}"), raw = ?pkt, "ATVV CTL");
@@ -515,6 +581,7 @@ async fn handle_start_search(
     instance_id: &InstanceId,
     profile: &Profile,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     state: &mut AtvvSessionState,
 ) {
     if state.mic_active && profile.audio.mic_trigger == MicTriggerMode::Toggle {
@@ -527,6 +594,8 @@ async fn handle_start_search(
         let _ = tx_ch.write(close_cmd).await;
         state.mic_active = false;
         mic.release(instance_id);
+        daemon_state.update_instance(instance_id, |i| i.active_audio = false);
+        daemon_state.emit_audio_level(instance_id, false, -96.0);
         return;
     }
 
@@ -552,6 +621,7 @@ async fn handle_start_search(
     } else {
         state.mic_active = true;
         state.frame_count = 0;
+        daemon_state.update_instance(instance_id, |i| i.active_audio = true);
     }
 }
 
@@ -560,6 +630,7 @@ fn handle_rx_packet(
     instance_id: &InstanceId,
     profile: &Profile,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     state: &mut AtvvSessionState,
 ) {
     if state.frame_count == 0 && state.rx_accum.is_empty() {
@@ -576,7 +647,7 @@ fn handle_rx_packet(
 
     while state.rx_accum.len() >= frame_len {
         let frame_bytes: Vec<u8> = state.rx_accum.drain(..frame_len).collect();
-        decode_and_push_frame(&frame_bytes, instance_id, profile, mic, state);
+        decode_and_push_frame(&frame_bytes, instance_id, profile, mic, daemon_state, state);
     }
 }
 
@@ -585,6 +656,7 @@ fn decode_and_push_frame(
     instance_id: &InstanceId,
     profile: &Profile,
     mic: &Arc<VirtualMicWriter>,
+    daemon_state: &Arc<DaemonState>,
     state: &mut AtvvSessionState,
 ) {
     state.pcm_buf.clear();
@@ -611,16 +683,22 @@ fn decode_and_push_frame(
         &mut state.pcm_buf
     };
 
-    apply_gain_db(out_samples, profile.audio.default_gain_db);
+    let gain_db = daemon_state.effective_gain_db(instance_id, profile.audio.default_gain_db);
+    apply_gain_db(out_samples, gain_db);
     let pushed = mic.push_samples(instance_id, out_samples);
     state.frame_count += 1;
+
+    let level_db = rms_db(out_samples);
+    if state.frame_count % 2 == 1 {
+        daemon_state.emit_audio_level(instance_id, true, level_db);
+    }
 
     if state.frame_count == 1 || state.frame_count % 15 == 0 {
         info!(
             instance = %instance_id,
             seq,
             pushed,
-            rms_db = format!("{:.1}", rms_db(out_samples)),
+            rms_db = format!("{level_db:.1}"),
             "ATVV audio frame decoded"
         );
     }
