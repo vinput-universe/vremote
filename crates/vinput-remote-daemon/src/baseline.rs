@@ -82,7 +82,7 @@ id = "vol_down"
 evdev = "KEY_VOLUMEDOWN"
 
 [[input.buttons]]
-id = "mute"
+id = "tv"
 evdev = "KEY_GRAVE"
 
 [[input.bindings]]
