@@ -10,6 +10,15 @@ name = "vinput-remote-daemon"
 path = "src/main.rs"
 
 [dependencies]
+bluer.workspace = true
+evdev.workspace = true
+futures.workspace = true
+pipewire.workspace = true
+ringbuf.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 vinput-remote-core.workspace = true
 vinput-remote-dbus.workspace = true
 

@@ -7,6 +7,7 @@ extend-exclude = [
 [default.extend-words]
 atvv = "atvv"
 bluer = "bluer"
+datas = "datas"
 evdev = "evdev"
 hidraw = "hidraw"
 uinput = "uinput"

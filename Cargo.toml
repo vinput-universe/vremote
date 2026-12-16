@@ -32,9 +32,17 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
+bluer = { version = "0.17", features = ["bluetoothd"] }
+evdev = { version = "0.13", features = ["tokio"] }
+futures = "0.3"
+pipewire = "0.9"
+ringbuf = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vinput-remote-core = { path = "crates/vinput-remote-core" }
 vinput-remote-dbus = { path = "crates/vinput-remote-dbus" }

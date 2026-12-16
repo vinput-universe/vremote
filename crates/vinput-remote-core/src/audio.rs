@@ -115,11 +115,16 @@ impl ImaAdpcmDecoder {
         i16::try_from(self.predictor).unwrap_or(0)
     }
 
-    /// Decode an ATVV frame (resets state per frame, MSB nibble first) into `out`.
+    /// Decode an ATVV v0.4 frame (resets state per frame, MSB nibble first) into `out`.
     pub fn decode_atvv_frame(&mut self, frame: &AtvvFrame<'_>, out: &mut Vec<i16>) {
         self.reset(frame.init_predictor, frame.init_step_index);
-        out.reserve(frame.payload.len() * 2);
-        for &byte in frame.payload {
+        self.decode_raw_bytes(frame.payload, out);
+    }
+
+    /// Decode headerless IMA-ADPCM bytes (ATVV v1.0, continuous state, MSB nibble first) into `out`.
+    pub fn decode_raw_bytes(&mut self, payload: &[u8], out: &mut Vec<i16>) {
+        out.reserve(payload.len() * 2);
+        for &byte in payload {
             out.push(self.decode_nibble(byte >> 4));
             out.push(self.decode_nibble(byte & 0x0f));
         }
