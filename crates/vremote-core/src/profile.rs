@@ -215,23 +215,22 @@ pub enum GestureKind {
     Hold,
 }
 
+/// Microphone control operation for [`Action::Mic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicActionOp {
+    PushToTalk,
+    ToggleCapture,
+    ToggleMute,
+}
+
 /// Action executed when a binding triggers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
-    Vinput {
-        cmd: String,
-        #[serde(default)]
-        mode: Option<String>,
-        #[serde(default)]
-        ime: bool,
-    },
-    Key {
-        keys: Vec<String>,
-    },
-    Shell {
-        command: Vec<String>,
-    },
+    Mic { op: MicActionOp },
+    Key { keys: Vec<String> },
+    Shell { command: Vec<String> },
     None,
 }
 
@@ -515,7 +514,7 @@ evdev = "KEY_RIGHT"
 [[input.bindings]]
 on = "voice"
 gesture = "hold"
-action = { type = "vinput", cmd = "start", mode = "normal", ime = true }
+action = { type = "mic", op = "push_to_talk" }
 
 [[input.bindings]]
 on = "home+right"

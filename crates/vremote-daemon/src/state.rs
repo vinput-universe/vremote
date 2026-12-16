@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::broadcast;
 use vremote_core::profile::{InstanceId, MicTriggerMode};
@@ -30,6 +31,7 @@ pub struct DaemonState {
     instances: RwLock<BTreeMap<String, RemoteInstanceInfo>>,
     learn_instance: RwLock<Option<String>>,
     last_status: RwLock<String>,
+    vinput_sync: AtomicBool,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
 
@@ -43,6 +45,7 @@ impl DaemonState {
             instances: RwLock::new(BTreeMap::new()),
             learn_instance: RwLock::new(None),
             last_status: RwLock::new("idle".into()),
+            vinput_sync: AtomicBool::new(false),
             events_tx,
         }
     }
@@ -85,7 +88,18 @@ impl DaemonState {
             active_audio_instance,
             connected_count,
             learn_instance,
+            vinput_sync: self.vinput_sync(),
         }
+    }
+
+    /// Return whether optional `org.vinput.Daemon` linkage is enabled.
+    pub fn vinput_sync(&self) -> bool {
+        self.vinput_sync.load(Ordering::Relaxed)
+    }
+
+    /// Toggle optional `org.vinput.Daemon` linkage.
+    pub fn set_vinput_sync(&self, enabled: bool) {
+        self.vinput_sync.store(enabled, Ordering::Relaxed);
     }
 
     /// Snapshot all known remote instances sorted by `instance_id`.

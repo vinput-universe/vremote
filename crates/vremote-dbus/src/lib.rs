@@ -28,6 +28,8 @@ pub struct DaemonStatus {
     pub connected_count: u32,
     /// Instance currently in button learn mode (`""` when inactive).
     pub learn_instance: String,
+    /// Optional D-Bus linkage with `org.vinput.Daemon` on voice start/stop.
+    pub vinput_sync: bool,
 }
 
 /// Live state of a discovered physical remote instance.
@@ -95,6 +97,9 @@ pub trait VremoteDaemon {
     /// Adjust and persist per-instance microphone gain in dB.
     fn set_instance_gain(&self, instance_id: &str, gain_db: f64) -> zbus::Result<()>;
 
+    /// Toggle optional `org.vinput.Daemon` voice-capture linkage.
+    fn set_vinput_sync(&self, enabled: bool) -> zbus::Result<()>;
+
     /// Emitted when overall daemon status transitions.
     #[zbus(signal)]
     fn status_changed(&self, status: String) -> zbus::Result<()>;
@@ -125,6 +130,7 @@ mod tests {
             active_audio_instance: String::new(),
             connected_count: 1,
             learn_instance: String::new(),
+            vinput_sync: false,
         };
         let encoded = serde_json::to_string(&status)?;
         let decoded: DaemonStatus = serde_json::from_str(&encoded)?;

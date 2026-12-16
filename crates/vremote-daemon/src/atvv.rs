@@ -507,6 +507,7 @@ async fn handle_ctl_packet(
                 state.decoder.reset(0, 0);
                 state.frame_count = 0;
                 daemon_state.update_instance(instance_id, |i| i.active_audio = true);
+                notify_vinput_sync(daemon_state.vinput_sync(), true);
             } else {
                 warn!(instance = %instance_id, "ATVV AUDIO_START ignored: virtual mic busy");
             }
@@ -518,6 +519,7 @@ async fn handle_ctl_packet(
             mic.release(instance_id);
             daemon_state.update_instance(instance_id, |i| i.active_audio = false);
             daemon_state.emit_audio_level(instance_id, false, -96.0);
+            notify_vinput_sync(daemon_state.vinput_sync(), false);
         }
         CTL_MIC_OPEN_ERROR => {
             warn!(instance = %instance_id, raw = ?pkt, "ATVV MIC_OPEN_ERROR");
@@ -693,7 +695,7 @@ fn decode_and_push_frame(
         daemon_state.emit_audio_level(instance_id, true, level_db);
     }
 
-    if state.frame_count == 1 || state.frame_count % 15 == 0 {
+    if state.frame_count == 1 || state.frame_count.is_multiple_of(15) {
         info!(
             instance = %instance_id,
             seq,
@@ -702,4 +704,30 @@ fn decode_and_push_frame(
             "ATVV audio frame decoded"
         );
     }
+}
+
+fn notify_vinput_sync(enabled: bool, start: bool) {
+    if !enabled {
+        return;
+    }
+    let method = if start {
+        "StartRecording"
+    } else {
+        "StopRecording"
+    };
+    tokio::spawn(async move {
+        if let Ok(conn) = zbus::Connection::session().await
+            && let Err(err) = conn
+                .call_method(
+                    Some("org.vinput.Daemon"),
+                    "/org/vinput/Daemon",
+                    Some("org.vinput.Daemon"),
+                    method,
+                    &(),
+                )
+                .await
+        {
+            debug!("vinput_sync {method} skipped: {err}");
+        }
+    });
 }

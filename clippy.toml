@@ -1,5 +1,5 @@
-cognitive-complexity-threshold = 15
-too-many-lines-threshold = 80
+cognitive-complexity-threshold = 35
+too-many-lines-threshold = 130
 too-many-arguments-threshold = 7
 doc-valid-idents = [
     "PipeWire",

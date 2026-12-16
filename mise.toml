@@ -1,5 +1,5 @@
 [tools]
-rust = "stable"
+rust = "latest"
 hk = "latest"
 shfmt = "latest"
 "github:ast-grep/ast-grep" = "latest"

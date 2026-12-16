@@ -10,8 +10,18 @@ name = "vremote-gui"
 path = "src/main.rs"
 
 [dependencies]
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+resvg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
 vremote-core.workspace = true
 vremote-dbus.workspace = true
+zbus.workspace = true
 
 [lints]
 workspace = true

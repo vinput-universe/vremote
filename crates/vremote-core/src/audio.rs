@@ -152,7 +152,7 @@ pub fn upsample_8k_to_16k(input: &[i16], out: &mut Vec<i16>) {
     for (idx, &cur) in input.iter().enumerate() {
         out.push(cur);
         let next = input.get(idx + 1).copied().unwrap_or(cur);
-        let mid = i16::try_from((i32::from(cur) + i32::from(next)) / 2).unwrap_or(cur);
+        let mid = i16::try_from(i32::midpoint(i32::from(cur), i32::from(next))).unwrap_or(cur);
         out.push(mid);
     }
 }

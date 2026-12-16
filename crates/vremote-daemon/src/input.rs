@@ -373,18 +373,8 @@ async fn dispatch_gestures(
 
 async fn execute_action(action: &Action, uinput: Option<&Arc<Mutex<VirtualDevice>>>) {
     match action {
-        Action::Vinput { cmd, mode, ime } => {
-            let mut args = vec![cmd.clone()];
-            if let Some(m) = mode {
-                args.push("--mode".into());
-                args.push(m.clone());
-            }
-            if *ime {
-                args.push("--ime".into());
-            }
-            if let Err(err) = Command::new("vinput").args(&args).spawn() {
-                warn!("Failed to invoke vinput {:?}: {err}", args);
-            }
+        Action::Mic { op } => {
+            info!(?op, "Mic gesture action triggered");
         }
         Action::Key { keys } => {
             let Some(uinput_dev) = uinput else {

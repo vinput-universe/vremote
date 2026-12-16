@@ -72,6 +72,11 @@ impl VremoteDbusService {
         }
     }
 
+    fn set_vinput_sync(&self, enabled: bool) {
+        info!(enabled, "D-Bus SetVinputSync");
+        self.state.set_vinput_sync(enabled);
+    }
+
     #[zbus(signal)]
     async fn status_changed(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
 

@@ -88,12 +88,12 @@ evdev = "KEY_GRAVE"
 [[input.bindings]]
 on = "voice"
 gesture = "hold"
-action = { type = "vinput", cmd = "start", mode = "normal", ime = true }
+action = { type = "mic", op = "push_to_talk" }
 
 [[input.bindings]]
 on = "voice"
 gesture = "double_tap"
-action = { type = "vinput", cmd = "start", mode = "command", ime = true }
+action = { type = "mic", op = "toggle_mute" }
 
 [[input.bindings]]
 on = "home+right"

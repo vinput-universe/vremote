@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
-vremote-core.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
