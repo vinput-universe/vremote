@@ -14,3 +14,6 @@ usvg = "usvg"
 zbus = "zbus"
 gpui = "gpui"
 uniq = "uniq"
+
+[default.extend-identifiers]
+PnP = "PnP"

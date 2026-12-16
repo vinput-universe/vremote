@@ -32,5 +32,9 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
 vinput-remote-core = { path = "crates/vinput-remote-core" }
 vinput-remote-dbus = { path = "crates/vinput-remote-dbus" }

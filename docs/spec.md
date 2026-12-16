@@ -40,7 +40,7 @@ vinput-universe/vinput-registry/
         │       ├── layout.svg
         │       └── README.md
         └── xiaomi/
-            └── ble_voice_2717_32b8/
+            └── rc001_ms/
                 ├── profile.toml
                 ├── layout.svg
                 └── README.md
@@ -175,21 +175,25 @@ Rust 代码只维护上述通用积木；**`profile.toml` 是每种型号的声�
   - **P1（覆盖 ~90%）**：`hidraw_report`（Telink/Nordic/Fire TV）+ `pipewire_capture`（G10S/G20S/MX3 等 2.4G UAC）+ `opus`
   - **P2（特色生态）**：Apple Siri Remote（含触控板）、LG Magic Remote（IMU 飞鼠）等社区扩展
 
-### 3.2 `profile.toml` 示例（小米蓝牙语音遥控器）
+### 3.2 `profile.toml` 示例（小米蓝牙语音遥控器 2 / RC001-MS）
+
+> **同 `VID:PID` 多外观消歧**：不同型号可能共用 `VID:PID`（如小米 `2717:32b8` 同时包含 `RC001-MS` 与 `RC003-MS`），`[match]` 支持按 BLE DIS `model_number`（`0x2a24`）、`version`（`id/version`）、`name` 逐级精准匹配，同时 `InstanceOverride` 支持 `profile_override` 手动切换外观/型号兜底。
 
 ```toml
 schema_version = 3
 
 [meta]
-id = "remote.xiaomi.ble_voice_2717_32b8"                # 展示名/描述由 vinput-registry/i18n/<locale>.json 提供
+id = "remote.xiaomi.rc001_ms"                           # 展示名/描述由 vinput-registry/i18n/<locale>.json 提供
 vendor = "xiaomi"
-model = "2717:32b8"
+model = "RC001-MS"
 
 [match]
 bus = "bluetooth"                                       # "bluetooth" | "usb"
 bustype = "0005"                                        # 内核 id/bustype：0005=BT, 0003=USB
 vid = "2717"                                            # 4 位小写 hex（通配时省略）
 pid = "32b8"                                            # 4 位小写 hex（通配时省略）
+version = "00a4"                                        # 可选：PnP id/version
+model_number = "RC001"                                  # 可选：BLE DIS 0x2a24 Model Number
 service_uuid = "ab5e0001-5a21-4f05-bc7d-af01f617b664"   # 可选
 
 [audio]
