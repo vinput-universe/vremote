@@ -1,9 +1,19 @@
-//! Command-line tool for syncing profiles from `vinput-registry`, generating
-//! `udev` rules, inspecting remote instances, and controlling the daemon.
+//! Command-line tool (`vremote`) for syncing profiles from `vinput-registry`,
+//! generating `udev` rules, inspecting remote instances, and controlling `vremote-daemon`.
 
-fn main() {
-    println!(
-        "vremote CLI (schema v{})",
-        vremote_core::PROFILE_SCHEMA_VERSION,
-    );
+mod cli;
+mod commands;
+mod registry;
+
+use clap::Parser;
+
+use crate::cli::Cli;
+
+#[tokio::main]
+async fn main() {
+    let parsed = Cli::parse();
+    if let Err(err) = commands::run(parsed.command, parsed.json).await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
 }
