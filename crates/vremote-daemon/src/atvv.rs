@@ -10,10 +10,10 @@ use bluer::{Adapter, AdapterEvent, Address, Device, DeviceEvent, DeviceProperty,
 use futures::{StreamExt, pin_mut};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
-use vinput_remote_core::audio::{
+use vremote_core::audio::{
     ImaAdpcmDecoder, apply_gain_db, deframe_atvv_6b, rms_db, upsample_8k_to_16k,
 };
-use vinput_remote_core::profile::{
+use vremote_core::profile::{
     BusType, CodecConfig, DeviceFingerprint, InstanceId, MicTriggerMode, Profile, TransportConfig,
     select_best_profile,
 };

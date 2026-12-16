@@ -256,7 +256,7 @@ impl InstanceId {
         &self.0
     }
 
-    /// Filesystem-safe filename stem for `~/.config/vinput-remote/instances/<stem>.toml`.
+    /// Filesystem-safe filename stem for `~/.config/vremote/instances/<stem>.toml`.
     pub fn sanitized_filename(&self) -> String {
         self.0
             .chars()
@@ -277,7 +277,7 @@ impl fmt::Display for InstanceId {
     }
 }
 
-/// Per-instance local user override (`~/.config/vinput-remote/instances/<id>.toml`).
+/// Per-instance local user override (`~/.config/vremote/instances/<id>.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InstanceOverride {
     /// Manual profile override when hardware descriptors are identical across shells.

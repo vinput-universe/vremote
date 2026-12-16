@@ -2,5 +2,5 @@
 //! real-time button/audio feedback, and gesture mapping.
 
 fn main() {
-    println!("vinput-remote-gui (bus {})", vinput_remote_dbus::BUS_NAME);
+    println!("vremote-gui (bus {})", vremote_dbus::BUS_NAME);
 }

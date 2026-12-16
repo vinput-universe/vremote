@@ -1,8 +1,8 @@
-//! Structured error types for `vinput-remote-core`.
+//! Structured error types for `vremote-core`.
 
 use thiserror::Error;
 
-/// Unified error type returned by `vinput-remote-core` operations.
+/// Unified error type returned by `vremote-core` operations.
 #[derive(Debug, Error)]
 pub enum CoreError {
     /// Unsupported `profile.toml` schema version.

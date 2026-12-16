@@ -1296,15 +1296,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d4a1f349e2ec5ca1ec3dcaa1baae4dac542a45b9d7ea1778f88ab1ed96e48c9"
 
 [[package]]
-name = "vinput-remote-cli"
+name = "vremote-cli"
 version = "0.1.0"
 dependencies = [
- "vinput-remote-core",
- "vinput-remote-dbus",
+ "vremote-core",
+ "vremote-dbus",
 ]
 
 [[package]]
-name = "vinput-remote-core"
+name = "vremote-core"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1314,7 +1314,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vinput-remote-daemon"
+name = "vremote-daemon"
 version = "0.1.0"
 dependencies = [
  "bluer",
@@ -1326,23 +1326,23 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "vinput-remote-core",
- "vinput-remote-dbus",
+ "vremote-core",
+ "vremote-dbus",
 ]
 
 [[package]]
-name = "vinput-remote-dbus"
+name = "vremote-dbus"
 version = "0.1.0"
 dependencies = [
- "vinput-remote-core",
+ "vremote-core",
 ]
 
 [[package]]
-name = "vinput-remote-gui"
+name = "vremote-gui"
 version = "0.1.0"
 dependencies = [
- "vinput-remote-core",
- "vinput-remote-dbus",
+ "vremote-core",
+ "vremote-dbus",
 ]
 
 [[package]]

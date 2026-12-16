@@ -1,17 +1,17 @@
 [package]
-name = "vinput-remote-gui"
+name = "vremote-gui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "vinput-remote-gui"
+name = "vremote-gui"
 path = "src/main.rs"
 
 [dependencies]
-vinput-remote-core.workspace = true
-vinput-remote-dbus.workspace = true
+vremote-core.workspace = true
+vremote-dbus.workspace = true
 
 [lints]
 workspace = true

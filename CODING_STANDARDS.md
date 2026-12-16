@@ -1,11 +1,11 @@
 # Coding Standards
 
-Tailored for `vinput-remote` (Rust 2024 workspace + PipeWire + BlueZ + evdev/uinput + GPUI).
+Tailored for `vremote` (Rust 2024 workspace + PipeWire + BlueZ + evdev/uinput + GPUI).
 
 ## 1. Crate & Dependency Discipline
 
-- Keep `vinput-remote-core` **pure and unit-testable without hardware**: no BlueZ, PipeWire, `evdev`, or GPUI dependencies.
-- Keep `vinput-remote-dbus` **contract-only**: D-Bus types, signals, and proxy/interface traits shared by daemon, CLI, and GUI.
+- Keep `vremote-core` **pure and unit-testable without hardware**: no BlueZ, PipeWire, `evdev`, or GPUI dependencies.
+- Keep `vremote-dbus` **contract-only**: D-Bus types, signals, and proxy/interface traits shared by daemon, CLI, and GUI.
 - Business logic (profile matching, i18n fallback, gesture FSM, ADPCM decoding, udev rendering) belongs in `core`, not inside daemon event loops or GUI views.
 
 ## 2. Error Handling & Safety
@@ -19,7 +19,7 @@ Tailored for `vinput-remote` (Rust 2024 workspace + PipeWire + BlueZ + evdev/uin
 
 - **Dedicated PipeWire OS thread**: PipeWire's `MainLoopRc` is `!Send` and lives on its own OS thread. Communicate with Tokio tasks via lock-free/bounded ring buffers — never acquire blocking mutexes, allocate, or perform I/O inside the PipeWire process callback.
 - **Persistent virtual mic**: configure `node.pause-on-idle = false` and `node.suspend-on-idle = false`; output silence when idle so downstream applications never lose their microphone on remote sleep/switch.
-- **Never block async executors**: `std::thread::sleep` is banned in `vinput-remote-daemon` (enforced by `ast-grep`).
+- **Never block async executors**: `std::thread::sleep` is banned in `vremote-daemon` (enforced by `ast-grep`).
 
 ## 4. Hardware, Hotplug & Security
 
@@ -30,5 +30,5 @@ Tailored for `vinput-remote` (Rust 2024 workspace + PipeWire + BlueZ + evdev/uin
 ## 5. Internationalization & UI
 
 - `profile.toml` and `layout.svg` must contain **zero hardcoded localized text**.
-- Resolve display strings via `en_US` → system locale → `~/.config/vinput-remote/i18n/<locale>.json` (device titles `<id>.title`, button labels `<id>.button.<btn>` → `remote.button.<btn>` → `<btn>`).
+- Resolve display strings via `en_US` → system locale → `~/.config/vremote/i18n/<locale>.json` (device titles `<id>.title`, button labels `<id>.button.<btn>` → `remote.button.<btn>` → `<btn>`).
 - Keep complexity thresholds enforced by `clippy.toml` (`cognitive_complexity <= 15`, `too_many_lines <= 80`).

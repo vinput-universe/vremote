@@ -1,15 +1,17 @@
 [package]
-name = "vinput-remote-core"
+name = "vremote-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "vremote"
+path = "src/main.rs"
+
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-toml.workspace = true
+vremote-core.workspace = true
+vremote-dbus.workspace = true
 
 [lints]
 workspace = true

@@ -3,7 +3,7 @@
 
 fn main() {
     println!(
-        "vinput-remote CLI (schema v{})",
-        vinput_remote_core::PROFILE_SCHEMA_VERSION,
+        "vremote CLI (schema v{})",
+        vremote_core::PROFILE_SCHEMA_VERSION,
     );
 }

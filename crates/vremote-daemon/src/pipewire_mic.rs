@@ -14,7 +14,7 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use thiserror::Error;
 use tracing::{error, info, warn};
-use vinput_remote_core::profile::InstanceId;
+use vremote_core::profile::InstanceId;
 
 /// Fixed virtual microphone sample rate (16 kHz mono S16LE).
 pub const VIRTUAL_MIC_SAMPLE_RATE: u32 = 16_000;

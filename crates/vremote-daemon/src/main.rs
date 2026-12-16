@@ -1,5 +1,5 @@
 //! Background daemon managing Bluetooth/USB remotes, PipeWire virtual mic,
-//! evdev/uinput gesture translation, and the `org.vinput.Remote1` D-Bus service.
+//! evdev/uinput gesture translation, and the `org.vremote.Daemon` D-Bus service.
 
 mod atvv;
 mod baseline;
@@ -26,12 +26,12 @@ async fn main() {
     let profiles = Arc::new(load_baseline_profiles());
     info!(
         profile_count = profiles.len(),
-        schema = vinput_remote_core::PROFILE_SCHEMA_VERSION,
-        bus = vinput_remote_dbus::BUS_NAME,
-        "Starting vinput-remote-daemon"
+        schema = vremote_core::PROFILE_SCHEMA_VERSION,
+        bus = vremote_dbus::BUS_NAME,
+        "Starting vremote-daemon"
     );
 
-    let mic_handle = match VirtualMicHandle::spawn("vinput_remote", "vinput Remote Microphone") {
+    let mic_handle = match VirtualMicHandle::spawn("vremote", "Vremote Virtual Microphone") {
         Ok(h) => h,
         Err(err) => {
             error!("Failed to start PipeWire virtual microphone: {err}");
@@ -53,9 +53,9 @@ async fn main() {
         error!("Failed to listen for Ctrl+C: {err}");
     }
 
-    info!("Shutting down vinput-remote-daemon...");
+    info!("Shutting down vremote-daemon...");
     let _ = shutdown_tx.send(true);
     let _ = tokio::join!(ble_task, input_task);
     mic_handle.shutdown();
-    info!("vinput-remote-daemon exited cleanly");
+    info!("vremote-daemon exited cleanly");
 }

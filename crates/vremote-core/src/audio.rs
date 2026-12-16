@@ -1,5 +1,5 @@
 //! Audio deframing, IMA/DVI ADPCM decoding, 8kHz->16kHz upsampling, gain scaling,
-//! and RMS level metering for `vinput-remote`.
+//! and RMS level metering for `vremote`.
 
 use crate::CoreError;
 

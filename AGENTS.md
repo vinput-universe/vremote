@@ -1,16 +1,16 @@
-# vinput-remote Agent Guide
+# vremote Agent Guide
 
-Routing index for `vinput-remote`. Detailed conventions live behind the pointers below.
+Routing index for `vremote`. Detailed conventions live behind the pointers below.
 
 > Language: reply in the user's conversational language.
 
 ## Crate Boundaries
 
-- `crates/vinput-remote-core/` — pure domain types, `profile.toml` schema, `vinput-registry` i18n loader, gesture FSM, audio codecs (ATVV IMA-ADPCM), `udev` rule generator (no I/O daemon runtime)
-- `crates/vinput-remote-dbus/` — shared Session D-Bus contract (`org.vinput.Remote` / `org.vinput.Remote1`)
-- `crates/vinput-remote-daemon/` — background service: BlueZ (`bluer`), PipeWire virtual mic thread, `evdev`/`uinput` grab & injection, D-Bus server
-- `crates/vinput-remote-cli/` — CLI (`sync`, `generate-udev`, `list`, `status`, `learn`)
-- `crates/vinput-remote-gui/` — native GPU configurator (GPUI + `usvg`)
+- `crates/vremote-core/` — pure domain types, `profile.toml` schema, `vinput-registry` i18n loader, gesture FSM, audio codecs (ATVV IMA-ADPCM), `udev` rule generator (no I/O daemon runtime)
+- `crates/vremote-dbus/` — shared Session D-Bus contract (`org.vremote.Daemon`)
+- `crates/vremote-daemon/` — background service: BlueZ (`bluer`), PipeWire virtual mic thread, `evdev`/`uinput` grab & injection, D-Bus server
+- `crates/vremote-cli/` — CLI (`sync`, `generate-udev`, `list`, `status`, `learn`)
+- `crates/vremote-gui/` — native GPU configurator (GPUI + `usvg`)
 
 ## Hard Invariants
 

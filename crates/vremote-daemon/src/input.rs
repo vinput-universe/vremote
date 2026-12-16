@@ -12,8 +12,8 @@ use evdev::{AttributeSet, Device, EventSummary, InputEvent, KeyCode};
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
-use vinput_remote_core::gesture::{GestureEvent, GestureFsm, GestureTiming};
-use vinput_remote_core::profile::{
+use vremote_core::gesture::{GestureEvent, GestureFsm, GestureTiming};
+use vremote_core::profile::{
     Action, Binding, BusType, DeviceFingerprint, InstanceId, Profile, select_best_profile,
 };
 
@@ -367,7 +367,7 @@ fn create_virtual_keyboard() -> std::io::Result<VirtualDevice> {
         keys.insert(KeyCode::new(code));
     }
     VirtualDevice::builder()?
-        .name("vinput-remote Virtual Keyboard")
+        .name("vremote Virtual Keyboard")
         .with_keys(&keys)?
         .build()
 }

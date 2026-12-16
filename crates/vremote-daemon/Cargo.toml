@@ -1,12 +1,12 @@
 [package]
-name = "vinput-remote-daemon"
+name = "vremote-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "vinput-remote-daemon"
+name = "vremote-daemon"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,8 +19,8 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-vinput-remote-core.workspace = true
-vinput-remote-dbus.workspace = true
+vremote-core.workspace = true
+vremote-dbus.workspace = true
 
 [lints]
 workspace = true

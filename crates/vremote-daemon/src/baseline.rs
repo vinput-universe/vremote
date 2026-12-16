@@ -1,7 +1,7 @@
 //! Built-in offline baseline profiles (fallback before `vinput-registry` sync).
 
 use tracing::warn;
-use vinput_remote_core::profile::Profile;
+use vremote_core::profile::Profile;
 
 const XIAOMI_RC001_MS_TOML: &str = r#"
 schema_version = 3

@@ -1,12 +1,12 @@
 [package]
-name = "vinput-remote-dbus"
+name = "vremote-dbus"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-vinput-remote-core.workspace = true
+vremote-core.workspace = true
 
 [lints]
 workspace = true

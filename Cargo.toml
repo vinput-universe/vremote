@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/vinput-remote-core",
-    "crates/vinput-remote-dbus",
-    "crates/vinput-remote-daemon",
-    "crates/vinput-remote-cli",
-    "crates/vinput-remote-gui",
+    "crates/vremote-core",
+    "crates/vremote-dbus",
+    "crates/vremote-daemon",
+    "crates/vremote-cli",
+    "crates/vremote-gui",
 ]
 
 [workspace.package]
@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/vinput-universe/vinput-remote"
+repository = "https://github.com/vinput-universe/vremote"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -44,5 +44,5 @@ tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "si
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-vinput-remote-core = { path = "crates/vinput-remote-core" }
-vinput-remote-dbus = { path = "crates/vinput-remote-dbus" }
+vremote-core = { path = "crates/vremote-core" }
+vremote-dbus = { path = "crates/vremote-dbus" }
