@@ -1,0 +1,16 @@
+[files]
+extend-exclude = [
+  "target",
+  "assets",
+]
+
+[default.extend-words]
+atvv = "atvv"
+bluer = "bluer"
+evdev = "evdev"
+hidraw = "hidraw"
+uinput = "uinput"
+usvg = "usvg"
+zbus = "zbus"
+gpui = "gpui"
+uniq = "uniq"

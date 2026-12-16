@@ -1,0 +1,8 @@
+id: no-blocking-sleep-in-daemon
+language: rust
+severity: error
+message: "Do not call std::thread::sleep in the daemon; use tokio::time::sleep or an event timer to avoid stalling async/audio loops."
+files:
+  - crates/vinput-remote-daemon/src/**/*.rs
+rule:
+  pattern: std::thread::sleep($$$ARGS)

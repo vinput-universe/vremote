@@ -1,0 +1,11 @@
+id: no-stdout-in-library-crates
+language: rust
+severity: error
+message: "Library crates must not print directly to stdout/stderr; use tracing or return structured Result values."
+files:
+  - crates/vinput-remote-core/src/**/*.rs
+  - crates/vinput-remote-dbus/src/**/*.rs
+rule:
+  any:
+    - pattern: println!($$$ARGS)
+    - pattern: eprintln!($$$ARGS)

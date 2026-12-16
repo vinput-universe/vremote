@@ -1,0 +1,14 @@
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 7
+doc-valid-idents = [
+    "PipeWire",
+    "WirePlumber",
+    "BlueZ",
+    "GPUI",
+    "Wayland",
+    "D-Bus",
+    "ATVV",
+    "IMA-ADPCM",
+    "..",
+]

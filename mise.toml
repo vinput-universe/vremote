@@ -1,0 +1,70 @@
+[tools]
+rust = "stable"
+hk = "latest"
+shfmt = "latest"
+"github:ast-grep/ast-grep" = "latest"
+"github:crate-ci/typos" = "latest"
+
+[tasks.default]
+description = "List available tasks"
+run = "mise tasks"
+
+[tasks.hooks-install]
+description = "Install hk git hooks with mise integration"
+run = "hk install --mise"
+
+[tasks.check]
+description = "Run all fast hk checks across the repo"
+run = "hk run check"
+
+[tasks."check:plan"]
+description = "Preview hk check execution plan without running tools"
+run = "hk run check --plan"
+
+[tasks."check:changed"]
+description = "Run hk check only on modified/staged/untracked files"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+{
+  git diff --name-only -z
+  git diff --cached --name-only -z
+  git ls-files --others --exclude-standard -z
+} | hk run check --files0-from - "$@"
+"""
+
+[tasks.fix]
+description = "Run all hk fixers to format files"
+run = "hk fix"
+
+[tasks."check:ast"]
+description = "Run Rust ast-grep structural rules"
+run = "ast-grep scan --error"
+
+[tasks."check:typos"]
+description = "Check spelling and identifier integrity via typos"
+run = "typos"
+
+[tasks.fmt]
+description = "Format Rust workspace with rustfmt"
+run = "cargo fmt --all"
+
+[tasks.clippy]
+description = "Run cargo clippy across all workspace targets"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run cargo test across the workspace"
+run = "cargo test --workspace"
+
+[tasks.build]
+description = "Build workspace binaries (debug)"
+run = "cargo build --workspace"
+
+[tasks."build:release"]
+description = "Build workspace binaries (release)"
+run = "cargo build --workspace --release"
+
+[tasks.ci]
+description = "Run full local CI gate (hk check + clippy + test)"
+depends = ["check", "clippy", "test"]

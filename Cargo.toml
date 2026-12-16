@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vinput-remote-core",
+    "crates/vinput-remote-dbus",
+    "crates/vinput-remote-daemon",
+    "crates/vinput-remote-cli",
+    "crates/vinput-remote-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/vinput-universe/vinput-remote"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+dbg_macro = "deny"
+cognitive_complexity = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[workspace.dependencies]
+vinput-remote-core = { path = "crates/vinput-remote-core" }
+vinput-remote-dbus = { path = "crates/vinput-remote-dbus" }
