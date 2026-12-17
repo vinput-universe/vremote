@@ -6451,6 +6451,7 @@ dependencies = [
 name = "vremote-gui"
 version = "0.1.0"
 dependencies = [
+ "evdev",
  "futures",
  "gpui",
  "gpui_platform",
@@ -6462,6 +6463,9 @@ dependencies = [
  "tokio",
  "vremote-core",
  "vremote-dbus",
+ "wayland-client",
+ "wayland-protocols",
+ "x11rb",
  "zbus 5.13.2",
 ]
 

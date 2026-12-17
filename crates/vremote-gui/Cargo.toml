@@ -10,6 +10,7 @@ name = "vremote-gui"
 path = "src/main.rs"
 
 [dependencies]
+evdev.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
@@ -21,6 +22,9 @@ smallvec.workspace = true
 tokio.workspace = true
 vremote-core.workspace = true
 vremote-dbus.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+x11rb = "0.13"
 zbus.workspace = true
 
 [lints]

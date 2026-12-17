@@ -3,6 +3,7 @@
 mod app_i18n;
 mod dbus_bridge;
 mod keymap;
+mod raw_key_capture;
 mod svg_remote;
 
 use std::cell::Cell;
@@ -13,19 +14,17 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, canvas,
-    div, img, px, rgb, rgba, size,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, canvas, div, img, px,
+    rgb, rgba, size,
 };
 use vremote_core::profile::{Action, Binding, GestureKind, MicActionOp, Profile};
 use vremote_dbus::RemoteInstanceInfo;
 
 use crate::app_i18n::{AppLocale, GuiI18n, registry_cache_dir};
 use crate::dbus_bridge::{DbusBridge, GuiBackendEvent, GuiCommand};
-use crate::keymap::{
-    format_evdev_keys, keystroke_to_evdev, modifiers_to_evdev, pretty_key_name,
-    toggle_modifier_side,
-};
+use crate::keymap::{format_evdev_keys, pretty_key_name};
+use crate::raw_key_capture::{CaptureSession, CaptureUpdate, start_raw_capture};
 use crate::svg_remote::{RenderedRemoteLayout, load_remote_layout};
 
 const STAGE_SVG_HEIGHT: f32 = 416.0;
@@ -138,6 +137,7 @@ struct VremoteAppView {
     show_library: bool,
     library_query: String,
     syncing_registry: bool,
+    capture_session: Option<CaptureSession>,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -184,6 +184,7 @@ impl VremoteAppView {
             show_library: false,
             library_query: String::new(),
             syncing_registry: false,
+            capture_session: None,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
@@ -194,7 +195,70 @@ impl VremoteAppView {
             changed = true;
             self.apply_backend_event(evt);
         }
+        if self.drain_capture_updates() {
+            changed = true;
+        }
         changed
+    }
+
+    fn drain_capture_updates(&mut self) -> bool {
+        let mut updates = Vec::new();
+        if let Some(session) = &self.capture_session {
+            while let Ok(u) = session.rx.try_recv() {
+                updates.push(u);
+            }
+        }
+        if updates.is_empty() {
+            return false;
+        }
+        for update in updates {
+            match update {
+                CaptureUpdate::Pending(mods) => {
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.pending_mods = mods;
+                    }
+                }
+                CaptureUpdate::Completed(keys) => {
+                    self.capture_session = None;
+                    if let Some(ed) = self.editor.as_mut() {
+                        let gesture = ed.gesture;
+                        ed.keys.clone_from(&keys);
+                        ed.pending_mods.clear();
+                        ed.recording_key = false;
+                        self.apply_binding(gesture, Action::Key { keys });
+                    }
+                }
+                CaptureUpdate::Cancelled => {
+                    self.capture_session = None;
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.pending_mods.clear();
+                        ed.recording_key = false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn begin_raw_capture(&mut self) {
+        if let Some(prev) = self.capture_session.take() {
+            prev.cancel();
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            ed.recording_key = true;
+            ed.pending_mods.clear();
+        }
+        self.capture_session = Some(start_raw_capture());
+    }
+
+    fn cancel_raw_capture(&mut self) {
+        if let Some(prev) = self.capture_session.take() {
+            prev.cancel();
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            ed.recording_key = false;
+            ed.pending_mods.clear();
+        }
     }
 
     fn apply_backend_event(&mut self, evt: GuiBackendEvent) {
@@ -331,37 +395,6 @@ impl VremoteAppView {
         }
     }
 
-    fn on_modifiers_changed(
-        &mut self,
-        event: &ModifiersChangedEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ed) = self.editor.as_mut() else {
-            return;
-        };
-        if !ed.recording_key {
-            return;
-        }
-        let current_mods = modifiers_to_evdev(event.modifiers);
-        if !current_mods.is_empty() {
-            for m in current_mods {
-                if !ed.pending_mods.contains(&m) {
-                    ed.pending_mods.push(m);
-                }
-            }
-            cx.notify();
-        } else if !ed.pending_mods.is_empty() {
-            // Standalone modifier(s) released without pressing a regular key.
-            let keys = std::mem::take(&mut ed.pending_mods);
-            let gesture = ed.gesture;
-            ed.keys.clone_from(&keys);
-            ed.recording_key = false;
-            self.apply_binding(gesture, Action::Key { keys });
-            cx.notify();
-        }
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
 
@@ -392,20 +425,10 @@ impl VremoteAppView {
         };
 
         if ed.recording_key {
-            if ks.key == "escape" && !ks.modifiers.modified() && ed.pending_mods.is_empty() {
-                ed.recording_key = false;
-                ed.pending_mods.clear();
-            } else {
-                let keys = keystroke_to_evdev(ks);
-                if !keys.is_empty() {
-                    let gesture = ed.gesture;
-                    ed.keys.clone_from(&keys);
-                    ed.pending_mods.clear();
-                    ed.recording_key = false;
-                    self.apply_binding(gesture, Action::Key { keys });
-                }
+            if ks.key == "escape" {
+                self.cancel_raw_capture();
+                cx.notify();
             }
-            cx.notify();
             return;
         }
 
@@ -943,16 +966,17 @@ impl VremoteAppView {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.cancel_raw_capture();
                         if let Some(ed) = this.editor.as_mut() {
                             ed.mode = mode;
-                            ed.pending_mods.clear();
-                            ed.recording_key = mode == EditorMode::Key;
                             window.focus(&this.focus_handle, cx);
                             if mode == EditorMode::None {
                                 this.apply_binding(gesture, Action::None);
                             } else if mode == EditorMode::Mic {
                                 let act = BindingEditorState::mic_action(gesture, ed.mic_choice);
                                 this.apply_binding(gesture, act);
+                            } else if mode == EditorMode::Key {
+                                this.begin_raw_capture();
                             }
                             cx.notify();
                         }
@@ -968,100 +992,123 @@ impl VremoteAppView {
         editor: &BindingEditorState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let label = if editor.recording_key {
-            if editor.pending_mods.is_empty() {
-                self.i18n.t("editor.recording_key").to_owned()
-            } else {
-                format!("{} + …", format_evdev_keys(&editor.pending_mods))
-            }
-        } else if editor.keys.is_empty() {
+        let label = if editor.keys.is_empty() {
             self.i18n.t("editor.record_idle").to_owned()
         } else {
             format_evdev_keys(&editor.keys)
         };
 
-        let mut wrap = div().flex().flex_col().gap(px(8.0)).child(
-            div()
-                .id("key-recorder-box")
-                .w_full()
-                .py(px(10.0))
-                .px(px(12.0))
-                .rounded(px(8.0))
-                .bg(if editor.recording_key {
-                    rgba(0xf59e_0b18)
-                } else {
-                    rgba(0xffff_ff0a)
-                })
-                .border_1()
-                .border_color(if editor.recording_key {
-                    rgb(0x00f5_9e0b)
-                } else {
-                    rgba(0xffff_ff1e)
-                })
-                .text_center()
-                .text_xs()
-                .text_color(if editor.recording_key {
-                    rgb(0x00fb_bf24)
-                } else {
-                    rgb(0x00ee_f1f6)
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(ed) = this.editor.as_mut() {
-                        ed.recording_key = !ed.recording_key;
-                        ed.pending_mods.clear();
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }
-                }))
-                .child(label),
-        );
+        div()
+            .id("key-recorder-box")
+            .w_full()
+            .py(px(10.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(rgba(0xffff_ff0a))
+            .border_1()
+            .border_color(rgba(0xffff_ff1e))
+            .text_center()
+            .text_xs()
+            .text_color(rgb(0x00ee_f1f6))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.begin_raw_capture();
+                cx.notify();
+            }))
+            .child(label)
+    }
 
-        // Only when recorded keys include a modifier, show inline L/R flip pills for those modifiers.
-        if !editor.recording_key {
-            let mod_indices: Vec<(usize, String)> = editor
-                .keys
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| toggle_modifier_side(k).is_some())
-                .map(|(i, k)| (i, k.clone()))
-                .collect();
-            if !mod_indices.is_empty() {
-                let mut pills = div().flex().items_center().gap(px(6.0));
-                for (idx, code) in mod_indices {
-                    let pill_id = SharedString::from(format!("flip-mod-{idx}"));
-                    pills = pills.child(
-                        div()
-                            .id(pill_id)
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(rgba(0x38bd_f81c))
-                            .border_1()
-                            .border_color(rgba(0x38bd_f855))
-                            .text_xs()
-                            .text_color(rgb(0x007d_d3fc))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(ed) = this.editor.as_mut()
-                                    && let Some(slot) = ed.keys.get_mut(idx)
-                                    && let Some(flipped) = toggle_modifier_side(slot)
-                                {
-                                    flipped.clone_into(slot);
-                                    let gesture = ed.gesture;
-                                    let keys = ed.keys.clone();
-                                    this.apply_binding(gesture, Action::Key { keys });
-                                    cx.notify();
-                                }
-                            }))
-                            .child(format!("{} ⇄", pretty_key_name(&code))),
-                    );
+    fn render_capture_modal(
+        &self,
+        editor: &BindingEditorState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut keys_row = div()
+            .min_h(px(36.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0));
+
+        if editor.pending_mods.is_empty() {
+            keys_row = keys_row.child(
+                div()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x00ee_f1f6))
+                    .child(self.i18n.t("editor.recording_key").to_owned()),
+            );
+        } else {
+            for (idx, code) in editor.pending_mods.iter().enumerate() {
+                if idx > 0 {
+                    keys_row =
+                        keys_row.child(div().text_sm().text_color(rgb(0x008a_94a6)).child("+"));
                 }
-                wrap = wrap.child(pills);
+                keys_row = keys_row.child(
+                    div()
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(rgba(0x38bd_f824))
+                        .border_1()
+                        .border_color(rgba(0x38bd_f873))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x007d_d3fc))
+                        .child(pretty_key_name(code)),
+                );
             }
+            keys_row = keys_row.child(div().text_sm().text_color(rgb(0x008a_94a6)).child("+ …"));
         }
 
-        wrap
+        let raw_line = editor.pending_mods.join(" + ");
+
+        div()
+            .id("capture-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x080a_0ea8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_raw_capture();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(340.0))
+                    .px(px(24.0))
+                    .py(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(0x001a_1e28))
+                    .border_1()
+                    .border_color(rgba(0x38bd_f873))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x0038_bdf8))
+                            .child(self.i18n.t("editor.capture_badge").to_owned()),
+                    )
+                    .child(keys_row)
+                    .child(
+                        div()
+                            .min_h(px(16.0))
+                            .text_xs()
+                            .text_color(rgb(0x008a_94a6))
+                            .child(raw_line),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x005e_6778))
+                            .child(self.i18n.t("editor.capture_hint").to_owned()),
+                    ),
+            )
     }
 
     fn render_mic_picker(
@@ -1443,16 +1490,24 @@ impl VremoteAppView {
 
 impl Render for VremoteAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let mut root = div()
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .size_full()
             .bg(rgb(0x0014_171d))
             .text_color(rgb(0x00ee_f1f6))
             .flex()
             .child(self.render_stage(cx))
-            .child(self.render_right_pane(cx))
+            .child(self.render_right_pane(cx));
+
+        if let Some(editor) = &self.editor
+            && editor.recording_key
+        {
+            root = root.child(self.render_capture_modal(editor, cx));
+        }
+
+        root
     }
 }
 
