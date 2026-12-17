@@ -1,0 +1,351 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Build target to run (all runs the standard release matrix)"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - tarball
+          - deb
+          - rpm
+          - arch
+      arch:
+        description: "Architecture filter (all, amd64, arm64)"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - amd64
+          - arm64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ github.event_name }}-${{ inputs.target || 'all' }}-${{ inputs.arch || 'all' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_archive: ${{ steps.meta.outputs.source_archive }}
+      run_tarball: ${{ steps.matrix.outputs.run_tarball }}
+      tarball_matrix: ${{ steps.matrix.outputs.tarball_matrix }}
+      run_deb: ${{ steps.matrix.outputs.run_deb }}
+      deb_matrix: ${{ steps.matrix.outputs.deb_matrix }}
+      run_rpm: ${{ steps.matrix.outputs.run_rpm }}
+      run_arch: ${{ steps.matrix.outputs.run_arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - id: meta
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if [[ -z "${version}" || "${version}" == "${tag}" ]]; then
+            version="$(tr -d '\n' < VERSION)"
+          fi
+
+          version_file="$(tr -d '\n' < VERSION)"
+          if [[ "${version_file}" != "${version}" ]]; then
+            echo "VERSION file (${version_file}) does not match release version (${version})" >&2
+            exit 1
+          fi
+
+          cargo_version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ "${cargo_version}" != "${version}" ]]; then
+            echo "Cargo.toml workspace version (${cargo_version}) does not match VERSION (${version})" >&2
+            exit 1
+          fi
+
+          {
+            echo "version=${version}"
+            echo "source_archive=vremote-${version}.tar.gz"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Create source archive
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="vremote-${{ steps.meta.outputs.version }}/" HEAD \
+            -o "dist/${{ steps.meta.outputs.source_archive }}"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: source-archive
+          path: dist/${{ steps.meta.outputs.source_archive }}
+          if-no-files-found: error
+
+      - id: matrix
+        shell: python3 {0}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target || 'all' }}
+          INPUT_ARCH: ${{ inputs.arch || 'all' }}
+        run: |
+          import json
+          import os
+
+          is_dispatch = os.environ["EVENT_NAME"] == "workflow_dispatch"
+          target = os.environ["INPUT_TARGET"] if is_dispatch else "all"
+          arch_filter = os.environ["INPUT_ARCH"] if is_dispatch else "all"
+
+          arches = [
+              {"arch": "x86_64", "deb_arch": "amd64", "runner": "ubuntu-24.04"},
+              {"arch": "aarch64", "deb_arch": "arm64", "runner": "ubuntu-24.04-arm"},
+          ]
+          selected = [
+              row for row in arches
+              if arch_filter == "all" or row["deb_arch"] == arch_filter
+          ]
+
+          run_tarball = target in ("all", "tarball") and bool(selected)
+          run_deb = target in ("all", "deb") and bool(selected)
+          run_rpm = target in ("all", "rpm") and arch_filter in ("all", "amd64")
+          run_arch = target in ("all", "arch") and arch_filter in ("all", "amd64")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run_tarball={'true' if run_tarball else 'false'}\n")
+              out.write(f"tarball_matrix={json.dumps({'include': selected if run_tarball else []}, separators=(',', ':'))}\n")
+              out.write(f"run_deb={'true' if run_deb else 'false'}\n")
+              out.write(f"deb_matrix={json.dumps({'include': selected if run_deb else []}, separators=(',', ':'))}\n")
+              out.write(f"run_rpm={'true' if run_rpm else 'false'}\n")
+              out.write(f"run_arch={'true' if run_arch else 'false'}\n")
+
+  tarball:
+    name: tarball-${{ matrix.arch }}
+    needs: prepare
+    if: needs.prepare.outputs.run_tarball == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.tarball_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libclang-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libfontconfig1-dev
+
+      - name: Setup mise and Rust toolchain
+        uses: jdx/mise-action@v2
+
+      - name: Build release workspace
+        run: mise exec -- cargo build --locked --release --workspace
+
+      - name: Package tarball
+        run: |
+          version="${{ needs.prepare.outputs.version }}"
+          stage="vremote-${version}-linux-${{ matrix.arch }}"
+          mkdir -p "${stage}/bin" "${stage}/share/systemd/user" "${stage}/share/applications" dist
+          install -m755 target/release/vremote "${stage}/bin/"
+          install -m755 target/release/vremote-daemon "${stage}/bin/"
+          install -m755 target/release/vremote-gui "${stage}/bin/"
+          install -m644 data/vremote-daemon.service "${stage}/share/systemd/user/"
+          install -m644 data/vremote-gui.desktop "${stage}/share/applications/"
+          install -m644 README.md README_zh.md "${stage}/"
+          tar -czf "dist/${stage}.tar.gz" "${stage}"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-tarball-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  deb:
+    name: deb-${{ matrix.deb_arch }}
+    needs: prepare
+    if: needs.prepare.outputs.run_deb == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.deb_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            dpkg-dev \
+            libclang-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libfontconfig1-dev
+
+      - name: Setup mise and Rust toolchain
+        uses: jdx/mise-action@v2
+
+      - name: Build release workspace
+        run: mise exec -- cargo build --locked --release --workspace
+
+      - name: Build .deb package
+        run: |
+          version="${{ needs.prepare.outputs.version }}"
+          arch="${{ matrix.deb_arch }}"
+          pkg_dir="pkg-deb"
+          mkdir -p "${pkg_dir}/DEBIAN" \
+            "${pkg_dir}/usr/bin" \
+            "${pkg_dir}/usr/lib/systemd/user" \
+            "${pkg_dir}/usr/share/applications" \
+            dist
+
+          install -m755 target/release/vremote "${pkg_dir}/usr/bin/"
+          install -m755 target/release/vremote-daemon "${pkg_dir}/usr/bin/"
+          install -m755 target/release/vremote-gui "${pkg_dir}/usr/bin/"
+          install -m644 data/vremote-daemon.service "${pkg_dir}/usr/lib/systemd/user/"
+          install -m644 data/vremote-gui.desktop "${pkg_dir}/usr/share/applications/"
+
+          cat > "${pkg_dir}/DEBIAN/control" <<EOF
+          Package: vremote
+          Version: ${version}
+          Section: utils
+          Priority: optional
+          Architecture: ${arch}
+          Maintainer: xifan233 <xifan2333@gmail.com>
+          Depends: bluez, dbus, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libwayland-client0, libxcb1, libfontconfig1
+          Description: Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and GPUI configurator
+          EOF
+
+          dpkg-deb --build --root-owner-group "${pkg_dir}" "dist/vremote_${version}_${arch}.deb"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-deb-${{ matrix.deb_arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: rpm-x86_64
+    needs: prepare
+    if: needs.prepare.outputs.run_rpm == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-archive
+          path: dist
+
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            rpm-build \
+            cargo \
+            rust \
+            clang-devel \
+            dbus-devel \
+            fontconfig-devel \
+            libxcb-devel \
+            libxkbcommon-devel \
+            pipewire-devel \
+            pkgconf-pkg-config \
+            wayland-devel
+
+      - name: Build RPM
+        run: |
+          version="${{ needs.prepare.outputs.version }}"
+          mkdir -p "${HOME}/rpmbuild/"{SOURCES,SPECS,RPMS}
+          cp "dist/${{ needs.prepare.outputs.source_archive }}" "${HOME}/rpmbuild/SOURCES/"
+          sed "s/@VREMOTE_VERSION@/${version}/g" packaging/fedora/vremote.spec \
+            > "${HOME}/rpmbuild/SPECS/vremote.spec"
+          rpmbuild -bb "${HOME}/rpmbuild/SPECS/vremote.spec" --define "_topdir ${HOME}/rpmbuild"
+          mkdir -p dist-rpm
+          cp "${HOME}"/rpmbuild/RPMS/*/*.rpm dist-rpm/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-rpm-x86_64
+          path: dist-rpm/*.rpm
+          if-no-files-found: error
+
+  arch:
+    name: arch-x86_64
+    needs: prepare
+    if: needs.prepare.outputs.run_arch == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-archive
+          path: dist
+
+      - name: Build Arch Linux package
+        run: |
+          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus libxkbcommon wayland libxcb fontconfig
+          useradd -m builder
+          mkdir -p /tmp/arch-build
+          version="${{ needs.prepare.outputs.version }}"
+          cp "dist/${{ needs.prepare.outputs.source_archive }}" /tmp/arch-build/
+          sed "s/@VREMOTE_VERSION@/${version}/g" packaging/arch/PKGBUILD.in > /tmp/arch-build/PKGBUILD
+          chown -R builder:builder /tmp/arch-build
+          su - builder -c "cd /tmp/arch-build && makepkg --noconfirm"
+          mkdir -p dist-arch
+          cp /tmp/arch-build/*.pkg.tar.zst dist-arch/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-arch-x86_64
+          path: dist-arch/*.pkg.tar.zst
+          if-no-files-found: error
+
+  publish:
+    name: publish-github-release
+    needs: [prepare, tarball, deb, rpm, arch]
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

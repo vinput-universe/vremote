@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=vremote
+GenericName=Voice Remote Configurator
+GenericName[zh_CN]=语音遥控器配置工具
+Comment=Configure Bluetooth and USB voice remotes on Linux
+Comment[zh_CN]=配置 Linux 蓝牙与 USB 语音遥控器
+Exec=vremote-gui
+Icon=audio-input-microphone
+Terminal=false
+Categories=Settings;AudioVideo;HardwareSettings;
+Keywords=remote;bluetooth;voice;microphone;atvv;vinput;
+StartupWMClass=vremote-gui

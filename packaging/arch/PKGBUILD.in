@@ -1,0 +1,35 @@
+# Maintainer: xifan233 <xifan2333@gmail.com>
+pkgname=vremote
+pkgver=@VREMOTE_VERSION@
+pkgrel=1
+pkgdesc='Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and native GPUI configurator'
+arch=('x86_64' 'aarch64')
+url='https://github.com/vinput-universe/vremote'
+license=('GPL-3.0-or-later')
+depends=('bluez' 'dbus' 'pipewire' 'libxkbcommon' 'wayland' 'libxcb' 'fontconfig')
+makedepends=('cargo' 'clang' 'pkgconf')
+source=("${pkgname}-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 target/release/vremote "${pkgdir}/usr/bin/vremote"
+  install -Dm755 target/release/vremote-daemon "${pkgdir}/usr/bin/vremote-daemon"
+  install -Dm755 target/release/vremote-gui "${pkgdir}/usr/bin/vremote-gui"
+  install -Dm644 data/vremote-daemon.service "${pkgdir}/usr/lib/systemd/user/vremote-daemon.service"
+  install -Dm644 data/vremote-gui.desktop "${pkgdir}/usr/share/applications/vremote-gui.desktop"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

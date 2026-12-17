@@ -1,0 +1,14 @@
+[Unit]
+Description=vremote Multi-Device Voice Remote Daemon
+Documentation=https://github.com/vinput-universe/vremote
+After=graphical-session.target pipewire.service bluetooth.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/vremote-daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

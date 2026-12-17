@@ -1,0 +1,137 @@
+name: channels
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to publish from
+        required: true
+        default: main
+      version:
+        description: Package version, for example 0.1.0
+        required: true
+      platform:
+        description: Platform to publish (all, copr, aur, crates)
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - copr
+          - aur
+          - crates
+
+permissions:
+  contents: read
+
+concurrency:
+  group: channels-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source_archive:
+    runs-on: ubuntu-24.04
+    outputs:
+      package_version: ${{ steps.meta.outputs.package_version }}
+      source_archive: ${{ steps.meta.outputs.source_archive }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - id: meta
+        shell: bash
+        run: |
+          version="${{ inputs.version }}"
+          version_file="$(tr -d '\n' < VERSION)"
+          if [[ "${version_file}" != "${version}" ]]; then
+            echo "VERSION file is ${version_file}, but channels input is ${version}" >&2
+            exit 1
+          fi
+          {
+            echo "package_version=${version}"
+            echo "source_archive=vremote-${version}.tar.gz"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Create source archive
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="vremote-${{ steps.meta.outputs.package_version }}/" HEAD \
+            -o "dist/${{ steps.meta.outputs.source_archive }}"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: source-archive
+          path: dist/${{ steps.meta.outputs.source_archive }}
+          if-no-files-found: error
+
+  copr:
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'copr' }}
+    needs: source_archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-archive
+          path: dist
+
+      - name: Install rpmbuild and copr-cli
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm python3-pip
+          pip install copr-cli --break-system-packages 2>/dev/null || pip install copr-cli
+
+      - name: Build SRPM and submit to COPR
+        shell: bash
+        run: |
+          version="${{ needs.source_archive.outputs.package_version }}"
+          mkdir -p "${HOME}/rpmbuild/"{SOURCES,SPECS,SRPMS} ~/.config
+          cp "dist/${{ needs.source_archive.outputs.source_archive }}" "${HOME}/rpmbuild/SOURCES/"
+          sed "s/@VREMOTE_VERSION@/${version}/g" packaging/fedora/vremote.spec \
+            > "${HOME}/rpmbuild/SPECS/vremote.spec"
+          rpmbuild -bs "${HOME}/rpmbuild/SPECS/vremote.spec" --define "_topdir ${HOME}/rpmbuild"
+
+          echo "${{ secrets.COPR_CONFIG }}" > ~/.config/copr
+          for srpm in "${HOME}"/rpmbuild/SRPMS/*.src.rpm; do
+            [[ -f "${srpm}" ]] || continue
+            copr-cli build vremote "${srpm}"
+          done
+
+  aur:
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'aur' }}
+    needs: source_archive
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Trigger AUR publish via aur-auto
+        env:
+          GH_TOKEN: ${{ secrets.AUR_AUTO_PAT }}
+        run: |
+          gh workflow run build-and-publish.yml \
+            --repo xifan2333/aur-auto \
+            --field package="vremote-bin" \
+            --field force=true
+
+  crates:
+    if: ${{ inputs.platform == 'crates' }}
+    needs: source_archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup mise and Rust toolchain
+        uses: jdx/mise-action@v2
+
+      - name: Publish library crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          mise exec -- cargo publish -p vremote-core --locked
+          sleep 20
+          mise exec -- cargo publish -p vremote-dbus --locked
