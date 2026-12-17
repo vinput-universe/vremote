@@ -8,6 +8,8 @@ url='https://github.com/vinput-universe/vremote'
 license=('GPL-3.0-or-later')
 depends=('bluez' 'dbus' 'pipewire' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libxcb' 'fontconfig')
 makedepends=('cargo' 'clang' 'pkgconf')
+# Rust's LLD cannot link ring's C objects built with GCC LTO.
+options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
