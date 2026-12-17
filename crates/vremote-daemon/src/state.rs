@@ -1,11 +1,14 @@
 //! Thread-safe runtime state shared between BLE, evdev, PipeWire, and D-Bus.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::broadcast;
-use vremote_core::profile::{InstanceId, MicTriggerMode};
+use vremote_core::profile::{
+    Action, Binding, GestureKind, InstanceId, InstanceOverride, MicTriggerMode,
+};
 use vremote_dbus::{ButtonEventPayload, DaemonStatus, RemoteInstanceInfo};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -21,6 +24,7 @@ pub enum DaemonEvent {
         active: bool,
         rms_db: f64,
     },
+    VinputSyncChanged(bool),
 }
 
 /// Shared runtime state of `vremote-daemon`.
@@ -29,6 +33,7 @@ pub struct DaemonState {
     version: String,
     pipewire_node: String,
     instances: RwLock<BTreeMap<String, RemoteInstanceInfo>>,
+    binding_overrides: RwLock<BTreeMap<String, Vec<Binding>>>,
     learn_instance: RwLock<Option<String>>,
     last_status: RwLock<String>,
     vinput_sync: AtomicBool,
@@ -43,6 +48,7 @@ impl DaemonState {
             version: version.to_owned(),
             pipewire_node: pipewire_node.to_owned(),
             instances: RwLock::new(BTreeMap::new()),
+            binding_overrides: RwLock::new(BTreeMap::new()),
             learn_instance: RwLock::new(None),
             last_status: RwLock::new("idle".into()),
             vinput_sync: AtomicBool::new(false),
@@ -97,9 +103,12 @@ impl DaemonState {
         self.vinput_sync.load(Ordering::Relaxed)
     }
 
-    /// Toggle optional `org.vinput.Daemon` linkage.
+    /// Toggle optional `org.vinput.Daemon` linkage and broadcast the change.
     pub fn set_vinput_sync(&self, enabled: bool) {
-        self.vinput_sync.store(enabled, Ordering::Relaxed);
+        let prev = self.vinput_sync.swap(enabled, Ordering::Relaxed);
+        if prev != enabled {
+            let _ = self.events_tx.send(DaemonEvent::VinputSyncChanged(enabled));
+        }
     }
 
     /// Snapshot all known remote instances sorted by `instance_id`.
@@ -119,6 +128,7 @@ impl DaemonState {
             }
             map.insert(info.instance_id.clone(), info.clone());
         }
+        self.ensure_override_loaded(&info.instance_id);
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(info));
         self.maybe_emit_status_change();
     }
@@ -170,7 +180,89 @@ impl DaemonState {
             entry.evdev_grabbed = grabbed;
             entry.clone()
         };
+        self.ensure_override_loaded(instance_id.as_str());
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
+    }
+
+    /// Return local binding overrides for `instance_id` (loading from disk on first access).
+    pub fn get_binding_overrides(&self, instance_id: &str) -> Vec<Binding> {
+        self.ensure_override_loaded(instance_id);
+        self.binding_overrides
+            .read()
+            .ok()
+            .and_then(|map| map.get(instance_id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Resolve effective action for `(target, gesture)`, prioritizing local overrides.
+    pub fn resolve_action(
+        &self,
+        instance_id: &InstanceId,
+        target: &str,
+        gesture: GestureKind,
+        profile_bindings: &[Binding],
+    ) -> Option<Action> {
+        if let Ok(map) = self.binding_overrides.read()
+            && let Some(overrides) = map.get(instance_id.as_str())
+            && let Some(found) = overrides
+                .iter()
+                .find(|b| b.on == target && b.gesture == gesture)
+        {
+            return Some(found.action.clone());
+        }
+        profile_bindings
+            .iter()
+            .find(|b| b.on == target && b.gesture == gesture)
+            .map(|b| b.action.clone())
+    }
+
+    /// Upsert a single binding override and persist to `~/.config/vremote/instances/<id>.toml`.
+    pub fn set_binding_override(&self, instance_id: &str, binding: Binding) -> Result<(), String> {
+        self.ensure_override_loaded(instance_id);
+        let updated_list = {
+            let mut map = self
+                .binding_overrides
+                .write()
+                .map_err(|_| "override lock poisoned".to_owned())?;
+            let list = map.entry(instance_id.to_owned()).or_default();
+            if let Some(slot) = list
+                .iter_mut()
+                .find(|b| b.on == binding.on && b.gesture == binding.gesture)
+            {
+                slot.action = binding.action;
+            } else {
+                list.push(binding);
+            }
+            list.clone()
+        };
+        save_instance_bindings(instance_id, Some(updated_list))
+    }
+
+    /// Clear all binding overrides for `instance_id` and persist.
+    pub fn reset_binding_overrides(&self, instance_id: &str) -> Result<(), String> {
+        if let Ok(mut map) = self.binding_overrides.write() {
+            map.insert(instance_id.to_owned(), Vec::new());
+        }
+        save_instance_bindings(instance_id, None)
+    }
+
+    fn ensure_override_loaded(&self, instance_id: &str) {
+        if instance_id.is_empty() {
+            return;
+        }
+        if self
+            .binding_overrides
+            .read()
+            .is_ok_and(|map| map.contains_key(instance_id))
+        {
+            return;
+        }
+        let loaded = load_instance_override(instance_id)
+            .and_then(|ov| ov.bindings)
+            .unwrap_or_default();
+        if let Ok(mut map) = self.binding_overrides.write() {
+            map.entry(instance_id.to_owned()).or_insert(loaded);
+        }
     }
 
     /// Read current effective gain (in dB) for an instance.
@@ -289,4 +381,46 @@ fn compute_status(active_audio: &str, learn_instance: &str) -> String {
     } else {
         "idle".into()
     }
+}
+
+fn instance_override_path(instance_id: &str) -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
+        || {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".config")
+        },
+        PathBuf::from,
+    );
+    let sanitized: String = instance_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join("vremote")
+        .join("instances")
+        .join(format!("{sanitized}.toml"))
+}
+
+fn load_instance_override(instance_id: &str) -> Option<InstanceOverride> {
+    let path = instance_override_path(instance_id);
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str(&text).ok()
+}
+
+fn save_instance_bindings(instance_id: &str, bindings: Option<Vec<Binding>>) -> Result<(), String> {
+    let path = instance_override_path(instance_id);
+    let mut ov = load_instance_override(instance_id).unwrap_or_default();
+    ov.bindings = bindings;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+    }
+    let body = toml::to_string_pretty(&ov).map_err(|e| format!("serialize override: {e}"))?;
+    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))
 }

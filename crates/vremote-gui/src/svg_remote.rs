@@ -26,7 +26,6 @@ pub struct RenderedRemoteLayout {
     pub image: Arc<RenderImage>,
     pub aspect_ratio: f32,
     pub buttons: BTreeMap<String, NormalizedRect>,
-    pub mic_hole: Option<(f32, f32)>,
 }
 
 impl std::fmt::Debug for RenderedRemoteLayout {
@@ -34,7 +33,6 @@ impl std::fmt::Debug for RenderedRemoteLayout {
         f.debug_struct("RenderedRemoteLayout")
             .field("aspect_ratio", &self.aspect_ratio)
             .field("button_count", &self.buttons.len())
-            .field("mic_hole", &self.mic_hole)
             .finish_non_exhaustive()
     }
 }
@@ -57,8 +55,7 @@ pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
     }
 
     let mut buttons = BTreeMap::new();
-    let mut mic_hole = None;
-    collect_semantic_nodes(tree.root(), svg_w, svg_h, &mut buttons, &mut mic_hole);
+    collect_semantic_nodes(tree.root(), svg_w, svg_h, &mut buttons);
 
     let scale = 2.0_f32;
     let px_w = (svg_w * scale).ceil().max(1.0) as u32;
@@ -70,9 +67,9 @@ pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
         &mut pixmap.as_mut(),
     );
 
-    // Convert premultiplied RGBA from tiny-skia to straight RGBA for `image::RgbaImage` / GPUI.
-    let mut rgba = pixmap.take();
-    for px in rgba.as_chunks_mut::<4>().0 {
+    // Unpremultiply tiny-skia RGBA and swizzle R/B to BGRA for GPUI `RenderImage`.
+    let mut bgra = pixmap.take();
+    for px in bgra.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = f32::from(a) / 255.0;
@@ -80,16 +77,16 @@ pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
             px[1] = (f32::from(px[1]) / af).min(255.0) as u8;
             px[2] = (f32::from(px[2]) / af).min(255.0) as u8;
         }
+        px.swap(0, 2);
     }
 
-    let img = RgbaImage::from_raw(px_w, px_h, rgba)?;
+    let img = RgbaImage::from_raw(px_w, px_h, bgra)?;
     let render_image = Arc::new(RenderImage::new(smallvec![Frame::new(img)]));
 
     Some(RenderedRemoteLayout {
         image: render_image,
         aspect_ratio: svg_w / svg_h,
         buttons,
-        mic_hole,
     })
 }
 
@@ -98,30 +95,25 @@ fn collect_semantic_nodes(
     svg_w: f32,
     svg_h: f32,
     buttons: &mut BTreeMap<String, NormalizedRect>,
-    mic_hole: &mut Option<(f32, f32)>,
 ) {
     for node in group.children() {
         let id = node.id();
-        if let Some(bbox) = node.abs_bounding_box() {
-            if let Some(btn_id) = id.strip_prefix("btn-") {
-                buttons.insert(
-                    btn_id.to_owned(),
-                    NormalizedRect {
-                        x: bbox.x() / svg_w,
-                        y: bbox.y() / svg_h,
-                        w: bbox.width() / svg_w,
-                        h: bbox.height() / svg_h,
-                    },
-                );
-            } else if id == "mic-hole" {
-                let cx = (bbox.x() + bbox.width() * 0.5) / svg_w;
-                let cy = (bbox.y() + bbox.height() * 0.5) / svg_h;
-                *mic_hole = Some((cx, cy));
-            }
+        if let Some(bbox) = node.abs_bounding_box()
+            && let Some(btn_id) = id.strip_prefix("btn-")
+        {
+            buttons.insert(
+                btn_id.to_owned(),
+                NormalizedRect {
+                    x: bbox.x() / svg_w,
+                    y: bbox.y() / svg_h,
+                    w: bbox.width() / svg_w,
+                    h: bbox.height() / svg_h,
+                },
+            );
         }
 
         if let Node::Group(child_group) = node {
-            collect_semantic_nodes(child_group, svg_w, svg_h, buttons, mic_hole);
+            collect_semantic_nodes(child_group, svg_w, svg_h, buttons);
         }
     }
 }

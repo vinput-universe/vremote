@@ -37,7 +37,7 @@ clap = { version = "4", features = ["derive"] }
 evdev = { version = "0.13", features = ["tokio"] }
 futures = "0.3"
 gpui = "0.3"
-gpui_platform = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pipewire = "0.9"
@@ -55,4 +55,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vremote-core = { path = "crates/vremote-core" }
 vremote-dbus = { path = "crates/vremote-dbus" }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = "5"

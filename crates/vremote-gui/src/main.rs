@@ -1,7 +1,8 @@
-//! Native GPU configurator (GPUI + `usvg`/`resvg`) for `vremote`.
+//! Minimalist native GPU configurator (GPUI + `usvg`/`resvg`) for `vremote`.
 
 mod app_i18n;
 mod dbus_bridge;
+mod keymap;
 mod svg_remote;
 
 use std::collections::{BTreeMap, HashSet};
@@ -9,27 +10,115 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, div,
-    img, px, rgb, rgba, size,
+    App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window, WindowBounds, WindowOptions, div, img, px, rgb, rgba, size,
 };
-use vremote_core::profile::{Action, GestureKind, MicActionOp, Profile};
+use vremote_core::profile::{Action, Binding, GestureKind, MicActionOp, Profile};
 use vremote_dbus::RemoteInstanceInfo;
 
 use crate::app_i18n::{AppLocale, GuiI18n, registry_cache_dir};
 use crate::dbus_bridge::{DbusBridge, GuiBackendEvent, GuiCommand};
+use crate::keymap::{format_evdev_keys, keystroke_to_evdev, modifiers_to_evdev};
 use crate::svg_remote::{RenderedRemoteLayout, load_remote_layout};
 
-const STAGE_SVG_HEIGHT: f32 = 430.0;
+const STAGE_SVG_HEIGHT: f32 = 416.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorMode {
+    Key,
+    Mic,
+    Shell,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicChoice {
+    Capture,
+    Mute,
+    ToggleVinput,
+}
+
+#[derive(Debug, Clone)]
+struct BindingEditorState {
+    gesture: GestureKind,
+    mode: EditorMode,
+    keys: Vec<String>,
+    recording_key: bool,
+    pending_mods: Vec<String>,
+    mic_choice: MicChoice,
+    shell_input: String,
+}
+
+impl BindingEditorState {
+    fn from_action(gesture: GestureKind, action: Option<&Action>) -> Self {
+        match action {
+            Some(Action::Key { keys }) => Self {
+                gesture,
+                mode: EditorMode::Key,
+                keys: keys.clone(),
+                recording_key: false,
+                pending_mods: Vec::new(),
+                mic_choice: MicChoice::Capture,
+                shell_input: String::new(),
+            },
+            Some(Action::Mic { op }) => Self {
+                gesture,
+                mode: EditorMode::Mic,
+                keys: Vec::new(),
+                recording_key: false,
+                pending_mods: Vec::new(),
+                mic_choice: match op {
+                    MicActionOp::ToggleMute => MicChoice::Mute,
+                    MicActionOp::ToggleVinputSync => MicChoice::ToggleVinput,
+                    MicActionOp::PushToTalk | MicActionOp::ToggleCapture => MicChoice::Capture,
+                },
+                shell_input: String::new(),
+            },
+            Some(Action::Shell { command }) => Self {
+                gesture,
+                mode: EditorMode::Shell,
+                keys: Vec::new(),
+                recording_key: false,
+                pending_mods: Vec::new(),
+                mic_choice: MicChoice::Capture,
+                shell_input: command.join(" "),
+            },
+            Some(Action::None) | None => Self {
+                gesture,
+                mode: EditorMode::None,
+                keys: Vec::new(),
+                recording_key: false,
+                pending_mods: Vec::new(),
+                mic_choice: MicChoice::Capture,
+                shell_input: String::new(),
+            },
+        }
+    }
+
+    fn mic_action(gesture: GestureKind, choice: MicChoice) -> Action {
+        let op = match choice {
+            MicChoice::Capture => {
+                if gesture == GestureKind::Hold {
+                    MicActionOp::PushToTalk
+                } else {
+                    MicActionOp::ToggleCapture
+                }
+            }
+            MicChoice::Mute => MicActionOp::ToggleMute,
+            MicChoice::ToggleVinput => MicActionOp::ToggleVinputSync,
+        };
+        Action::Mic { op }
+    }
+}
 
 #[allow(clippy::struct_excessive_bools)]
 struct VremoteAppView {
+    focus_handle: FocusHandle,
     i18n: GuiI18n,
     bridge: DbusBridge,
     daemon_online: bool,
-    daemon_status: String,
     vinput_sync: bool,
-    learning: bool,
     instances: Vec<RemoteInstanceInfo>,
     selected_instance_idx: usize,
     selected_button: String,
@@ -38,6 +127,11 @@ struct VremoteAppView {
     audio_rms_db: f64,
     profiles: BTreeMap<String, Profile>,
     layouts: BTreeMap<String, RenderedRemoteLayout>,
+    overrides: BTreeMap<String, Vec<Binding>>,
+    editor: Option<BindingEditorState>,
+    show_library: bool,
+    library_query: String,
+    syncing_registry: bool,
 }
 
 impl VremoteAppView {
@@ -47,7 +141,6 @@ impl VremoteAppView {
         let bridge = DbusBridge::spawn();
         let (profiles, layouts) = load_cached_profiles_and_layouts();
 
-        // Poll D-Bus backend channel at ~60 Hz so button/audio updates animate smoothly.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -66,12 +159,11 @@ impl VremoteAppView {
         .detach();
 
         Self {
+            focus_handle: cx.focus_handle(),
             i18n,
             bridge,
             daemon_online: false,
-            daemon_status: "disconnected".into(),
             vinput_sync: false,
-            learning: false,
             instances: Vec::new(),
             selected_instance_idx: 0,
             selected_button: "voice".into(),
@@ -80,6 +172,11 @@ impl VremoteAppView {
             audio_rms_db: -96.0,
             profiles,
             layouts,
+            overrides: BTreeMap::new(),
+            editor: None,
+            show_library: false,
+            library_query: String::new(),
+            syncing_registry: false,
         }
     }
 
@@ -96,23 +193,22 @@ impl VremoteAppView {
         match evt {
             GuiBackendEvent::Snapshot { status, instances } => {
                 self.daemon_online = true;
-                self.daemon_status = status.status;
                 self.vinput_sync = status.vinput_sync;
-                self.learning = !status.learn_instance.is_empty();
                 self.instances = instances;
                 if self.selected_instance_idx >= self.instances.len() {
                     self.selected_instance_idx = 0;
                 }
             }
+            GuiBackendEvent::BindingOverrides {
+                instance_id,
+                bindings,
+            } => {
+                self.overrides.insert(instance_id, bindings);
+            }
             GuiBackendEvent::Disconnected => {
                 self.daemon_online = false;
-                self.daemon_status = "disconnected".into();
                 self.audio_active = false;
                 self.audio_rms_db = -96.0;
-            }
-            GuiBackendEvent::StatusChanged(status) => {
-                self.daemon_status = status;
-                self.learning = self.daemon_status == "learning";
             }
             GuiBackendEvent::InstanceChanged(info) => {
                 if let Some(slot) = self
@@ -134,8 +230,9 @@ impl VremoteAppView {
                 match evt.phase.as_str() {
                     "down" => {
                         self.pressed_buttons.insert(target_id.clone());
-                        if !target_id.is_empty() {
+                        if !target_id.is_empty() && self.selected_button != target_id {
                             self.selected_button = target_id;
+                            self.editor = None;
                         }
                     }
                     "up" => {
@@ -147,6 +244,16 @@ impl VremoteAppView {
             GuiBackendEvent::AudioLevel { active, rms_db } => {
                 self.audio_active = active;
                 self.audio_rms_db = rms_db;
+            }
+            GuiBackendEvent::VinputSyncChanged(enabled) => {
+                self.vinput_sync = enabled;
+            }
+            GuiBackendEvent::RegistrySynced => {
+                self.syncing_registry = false;
+                let (profiles, layouts) = load_cached_profiles_and_layouts();
+                self.profiles = profiles;
+                self.layouts = layouts;
+                self.i18n = GuiI18n::load(self.i18n.locale());
             }
         }
     }
@@ -171,8 +278,173 @@ impl VremoteAppView {
         )
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn effective_action(&self, profile: Option<&Profile>, gesture: GestureKind) -> Option<Action> {
+        if let Some(inst) = self.current_instance()
+            && let Some(list) = self.overrides.get(&inst.instance_id)
+            && let Some(found) = list
+                .iter()
+                .find(|b| b.on == self.selected_button && b.gesture == gesture)
+        {
+            return Some(found.action.clone());
+        }
+        profile
+            .and_then(|p| {
+                p.input
+                    .bindings
+                    .iter()
+                    .find(|b| b.on == self.selected_button && b.gesture == gesture)
+            })
+            .map(|b| b.action.clone())
+    }
+
+    fn apply_binding(&mut self, gesture: GestureKind, action: Action) {
+        let target = self.selected_button.clone();
+        if let Some(inst) = self.current_instance() {
+            let instance_id = inst.instance_id.clone();
+            let list = self.overrides.entry(instance_id.clone()).or_default();
+            if let Some(slot) = list
+                .iter_mut()
+                .find(|b| b.on == target && b.gesture == gesture)
+            {
+                slot.action = action.clone();
+            } else {
+                list.push(Binding {
+                    on: target.clone(),
+                    gesture,
+                    action: action.clone(),
+                });
+            }
+            self.bridge.send(GuiCommand::SetBinding {
+                instance_id,
+                target,
+                gesture,
+                action,
+            });
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        if !ed.recording_key {
+            return;
+        }
+        let current_mods = modifiers_to_evdev(event.modifiers);
+        if !current_mods.is_empty() {
+            for m in current_mods {
+                if !ed.pending_mods.contains(&m) {
+                    ed.pending_mods.push(m);
+                }
+            }
+            cx.notify();
+        } else if !ed.pending_mods.is_empty() {
+            // Standalone modifier(s) released without pressing a regular key.
+            let keys = std::mem::take(&mut ed.pending_mods);
+            let gesture = ed.gesture;
+            ed.keys.clone_from(&keys);
+            ed.recording_key = false;
+            self.apply_binding(gesture, Action::Key { keys });
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+
+        if self.show_library {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.show_library = false;
+                    self.library_query.clear();
+                }
+                "backspace" => {
+                    self.library_query.pop();
+                }
+                "space" => {
+                    self.library_query.push(' ');
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.library_query.push_str(ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+
+        if ed.recording_key {
+            if ks.key == "escape" && !ks.modifiers.modified() && ed.pending_mods.is_empty() {
+                ed.recording_key = false;
+                ed.pending_mods.clear();
+            } else {
+                let keys = keystroke_to_evdev(ks);
+                if !keys.is_empty() {
+                    let gesture = ed.gesture;
+                    ed.keys.clone_from(&keys);
+                    ed.pending_mods.clear();
+                    ed.recording_key = false;
+                    self.apply_binding(gesture, Action::Key { keys });
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if ed.mode == EditorMode::Shell {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.editor = None;
+                }
+                "enter" => {
+                    let gesture = ed.gesture;
+                    let parts: Vec<String> = ed
+                        .shell_input
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                    let action = if parts.is_empty() {
+                        Action::None
+                    } else {
+                        Action::Shell { command: parts }
+                    };
+                    self.apply_binding(gesture, action);
+                }
+                "backspace" => {
+                    ed.shell_input.pop();
+                }
+                "space" => {
+                    ed.shell_input.push(' ');
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        ed.shell_input.push_str(ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if ks.key == "escape" {
+            self.editor = None;
+            cx.notify();
+        }
+    }
+
+    fn render_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile_id = self.active_profile_id();
+        let layout = self.layouts.get(profile_id);
         let device_title: SharedString = if let Some(inst) = self.current_instance() {
             self.i18n.remote_title(&inst.profile_id).to_owned().into()
         } else if self.profiles.contains_key(profile_id) {
@@ -181,193 +453,117 @@ impl VremoteAppView {
             self.i18n.t("header.no_device").to_owned().into()
         };
 
-        let (status_color, status_key) = if !self.daemon_online {
-            (0x00ef_4444, "status.disconnected")
-        } else if self.learning {
-            (0x00f5_9e0b, "status.learning")
+        let dot_color = if !self.daemon_online {
+            0x00ef_4444
         } else if self.audio_active {
-            (0x0038_bdf8, "status.capturing")
+            0x0038_bdf8
         } else {
-            (0x0034_d399, "status.connected")
+            0x0034_d399
         };
 
         let battery_text: SharedString = self
             .current_instance()
             .filter(|i| i.battery >= 0)
-            .map_or_else(|| "--".into(), |i| format!("{}%", i.battery).into());
+            .map_or_else(
+                || String::new().into(),
+                |i| format!("{}%", i.battery).into(),
+            );
+
+        let level_ratio = ((self.audio_rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let meter_width = (260.0 * level_ratio) as f32;
 
         div()
-            .h(px(56.0))
-            .w_full()
+            .w(px(300.0))
+            .h_full()
+            .bg(rgb(0x0011_1318))
+            .border_r_1()
+            .border_color(rgba(0xffff_ff12))
             .px(px(20.0))
-            .bg(rgb(0x001b_1e26))
-            .border_b_1()
-            .border_color(rgb(0x0028_2d38))
+            .py(px(22.0))
             .flex()
+            .flex_col()
             .items_center()
             .justify_between()
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .justify_between()
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x00f3_f5f8))
-                            .child(self.i18n.t("app.title").to_owned()),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .rounded(px(12.0))
-                            .bg(rgb(0x0022_2733))
-                            .border_1()
-                            .border_color(rgb(0x0031_3848))
+                            .id("device-library-toggle")
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(if self.show_library {
+                                rgba(0x38bd_f824)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_library = !this.show_library;
+                                this.library_query.clear();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .w(px(7.0))
                                     .h(px(7.0))
                                     .rounded_full()
-                                    .bg(rgb(status_color)),
+                                    .bg(rgb(dot_color)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0x00d8_dee9))
-                                    .child(self.i18n.t(status_key).to_owned()),
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0x00ee_f1f6))
+                                    .child(format!("{device_title} ▾")),
                             ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(0x0023_2732))
-                            .border_1()
-                            .border_color(rgb(0x0034_3a49))
-                            .text_xs()
-                            .text_color(rgb(0x00e6_eaf0))
-                            .child(device_title),
                     )
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(0x0023_2732))
-                            .border_1()
-                            .border_color(rgb(0x0031_3745))
                             .text_xs()
-                            .text_color(rgb(0x009a_a4b5))
+                            .text_color(rgb(0x008a_94a6))
                             .child(battery_text),
-                    )
-                    .child(
-                        div()
-                            .id("lang-toggle")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(0x0023_2732))
-                            .border_1()
-                            .border_color(rgb(0x0034_3a49))
-                            .text_xs()
-                            .text_color(rgb(0x00dc_e2ec))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = this.i18n.locale().toggled();
-                                this.i18n = GuiI18n::load(next);
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t("header.lang_toggle").to_owned()),
                     ),
             )
-    }
-
-    fn render_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profile_id = self.active_profile_id();
-        let layout = self.layouts.get(profile_id);
-        let level_ratio = ((self.audio_rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
-        #[allow(clippy::cast_possible_truncation)]
-        let meter_width = (264.0 * level_ratio) as f32;
-
-        let grab_label = if self.current_instance().is_some_and(|i| i.evdev_grabbed) {
-            self.i18n.t("stage.exclusive_grab")
-        } else {
-            self.i18n.t("stage.not_grabbed")
-        };
-
-        div()
-            .w(px(350.0))
-            .h_full()
-            .bg(rgb(0x0014_171e))
-            .border_r_1()
-            .border_color(rgb(0x0026_2b36))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_between()
-            .py(px(20.0))
             .child(self.render_remote_canvas(layout, cx))
             .child(
                 div()
-                    .w(px(300.0))
-                    .p(px(14.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(0x001b_1f28))
-                    .border_1()
-                    .border_color(rgb(0x002c_3342))
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div().text_xs().text_color(rgb(0x00e5_eaf2)).child(format!(
-                                    "{} · vremote",
-                                    self.i18n.t("stage.virtual_mic")
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x0038_bdf8))
-                                    .child(format!("{:.1} dB", self.audio_rms_db)),
-                            ),
+                            .text_xs()
+                            .text_color(rgb(0x008a_94a6))
+                            .child(self.i18n.t("stage.virtual_mic").to_owned())
+                            .child(format!("{:.1} dB", self.audio_rms_db)),
                     )
                     .child(
                         div()
-                            .w(px(264.0))
-                            .h(px(7.0))
+                            .w(px(260.0))
+                            .h(px(4.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0x0026_2c38))
+                            .bg(rgba(0xffff_ff14))
                             .child(
                                 div()
                                     .w(px(meter_width))
-                                    .h(px(7.0))
+                                    .h(px(4.0))
                                     .rounded(px(4.0))
                                     .bg(rgb(0x0038_bdf8)),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x0088_92a4))
-                            .child(grab_label.to_owned()),
                     ),
             )
     }
@@ -384,8 +580,8 @@ impl VremoteAppView {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(0x0088_92a4))
-                .child("Run `vremote profile sync` to load SVG layout")
+                .text_color(rgb(0x008a_94a6))
+                .child("vremote profile sync")
                 .into_any_element();
         };
 
@@ -398,28 +594,8 @@ impl VremoteAppView {
             .h(px(canvas_h))
             .child(img(layout.image.clone()).w(px(canvas_w)).h(px(canvas_h)));
 
-        // Live soundwave ripple centered on `mic-hole` when capturing audio
-        if self.audio_active
-            && let Some((mx, my)) = layout.mic_hole
-        {
-            let mic_x = mx * canvas_w;
-            let mic_y = my * canvas_h;
-            container = container.child(
-                div()
-                    .absolute()
-                    .left(px(mic_x - 16.0))
-                    .top(px(mic_y - 16.0))
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(rgba(0x38bd_f899)),
-            );
-        }
-
-        // Interactive GPUI hitboxes aligned with every `btn-*` bounding box from `usvg`
         for (btn_id, rect) in &layout.buttons {
-            let is_selected = self.selected_button == *btn_id;
+            let is_selected = !self.show_library && self.selected_button == *btn_id;
             let is_pressed = self.pressed_buttons.contains(btn_id);
             let btn_id_owned = btn_id.clone();
 
@@ -433,7 +609,11 @@ impl VremoteAppView {
                 .rounded_full()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_button.clone_from(&btn_id_owned);
+                    this.show_library = false;
+                    if this.selected_button != btn_id_owned {
+                        this.selected_button.clone_from(&btn_id_owned);
+                        this.editor = None;
+                    }
                     cx.notify();
                 }));
 
@@ -444,7 +624,7 @@ impl VremoteAppView {
                     .border_color(rgb(0x0034_d399));
             } else if is_selected {
                 hitbox = hitbox
-                    .bg(rgba(0x38bd_f833))
+                    .bg(rgba(0x38bd_f828))
                     .border_2()
                     .border_color(rgb(0x0038_bdf8));
             }
@@ -455,33 +635,517 @@ impl VremoteAppView {
         container.into_any_element()
     }
 
+    fn render_right_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.show_library {
+            self.render_library(cx).into_any_element()
+        } else {
+            self.render_inspector(cx).into_any_element()
+        }
+    }
+
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile_id = self.active_profile_id();
         let profile = self.profiles.get(profile_id);
         let btn_title = self.i18n.button_label(profile_id, &self.selected_button);
-        let evdev_name = profile
-            .and_then(|p| {
-                p.input
-                    .buttons
-                    .iter()
-                    .find(|b| b.id == self.selected_button)
-                    .map(|b| b.evdev.as_str())
-            })
-            .unwrap_or("—");
 
-        let learn_label = if self.learning {
-            self.i18n.t("inspector.learn_active")
+        div()
+            .flex_1()
+            .h_full()
+            .px(px(28.0))
+            .pt(px(26.0))
+            .pb(px(22.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x00ee_f1f6))
+                                    .child(btn_title.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .id("reset-defaults-btn")
+                                            .px(px(6.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .text_xs()
+                                            .text_color(rgb(0x008a_94a6))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(inst) = this.current_instance() {
+                                                    let id = inst.instance_id.clone();
+                                                    this.overrides.remove(&id);
+                                                    this.editor = None;
+                                                    this.bridge.send(GuiCommand::ResetBindings {
+                                                        instance_id: id,
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                self.i18n.t("inspector.reset_defaults").to_owned(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("lang-toggle")
+                                            .px(px(6.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .text_xs()
+                                            .text_color(rgb(0x008a_94a6))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = this.i18n.locale().toggled();
+                                                this.i18n = GuiI18n::load(next);
+                                                cx.notify();
+                                            }))
+                                            .child(self.i18n.t("header.lang_toggle").to_owned()),
+                                    ),
+                            ),
+                    )
+                    .child(self.render_gestures_group(profile, cx)),
+            )
+            .child(self.render_footer_bar(cx))
+    }
+
+    fn render_gestures_group(
+        &self,
+        profile: Option<&Profile>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut group = div()
+            .rounded(px(12.0))
+            .bg(rgb(0x001b_1f27))
+            .border_1()
+            .border_color(rgba(0xffff_ff12))
+            .flex()
+            .flex_col();
+
+        for (idx, (kind, key, row_id)) in [
+            (GestureKind::Tap, "gesture.tap", "gesture-row-tap"),
+            (
+                GestureKind::DoubleTap,
+                "gesture.double_tap",
+                "gesture-row-double-tap",
+            ),
+            (GestureKind::Hold, "gesture.hold", "gesture-row-hold"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let current = self.effective_action(profile, kind);
+            let is_open = self.editor.as_ref().is_some_and(|e| e.gesture == kind);
+            let is_empty = matches!(current, None | Some(Action::None));
+            let action_text = current.as_ref().map_or_else(
+                || self.i18n.t("action.unbound").to_owned(),
+                |a| self.format_action(a),
+            );
+            let current_for_click = current.clone();
+
+            let mut item = div().flex().flex_col();
+            if idx > 0 {
+                item = item.border_t_1().border_color(rgba(0xffff_ff12));
+            }
+
+            item = item.child(
+                div()
+                    .id(row_id)
+                    .px(px(16.0))
+                    .py(px(13.0))
+                    .bg(if is_open {
+                        rgba(0x38bd_f810)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.editor.as_ref().is_some_and(|e| e.gesture == kind) {
+                            this.editor = None;
+                        } else {
+                            this.editor = Some(BindingEditorState::from_action(
+                                kind,
+                                current_for_click.as_ref(),
+                            ));
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x00ee_f1f6))
+                            .child(self.i18n.t(key).to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_xs()
+                            .text_color(if is_empty {
+                                rgb(0x005e_6778)
+                            } else {
+                                rgb(0x0038_bdf8)
+                            })
+                            .child(action_text)
+                            .child(
+                                div()
+                                    .text_color(if is_open {
+                                        rgb(0x0038_bdf8)
+                                    } else {
+                                        rgb(0x005e_6778)
+                                    })
+                                    .child(if is_open { "⌄" } else { "›" }),
+                            ),
+                    ),
+            );
+
+            if is_open && let Some(editor) = &self.editor {
+                item = item.child(self.render_inline_editor(editor, cx));
+            }
+
+            group = group.child(item);
+        }
+
+        group
+    }
+
+    fn render_inline_editor(
+        &self,
+        editor: &BindingEditorState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut box_el = div()
+            .px(px(16.0))
+            .pt(px(12.0))
+            .pb(px(15.0))
+            .bg(rgba(0x0000_0038))
+            .border_t_1()
+            .border_color(rgba(0xffff_ff12))
+            .flex()
+            .flex_col()
+            .gap(px(11.0))
+            .child(self.render_editor_mode_tabs(editor.mode, editor.gesture, cx));
+
+        match editor.mode {
+            EditorMode::Key => {
+                box_el = box_el.child(self.render_key_recorder(editor, cx));
+            }
+            EditorMode::Mic => {
+                box_el =
+                    box_el.child(self.render_mic_picker(editor.gesture, editor.mic_choice, cx));
+            }
+            EditorMode::Shell => {
+                box_el = box_el.child(self.render_shell_input(&editor.shell_input));
+            }
+            EditorMode::None => {}
+        }
+
+        box_el
+    }
+
+    fn render_editor_mode_tabs(
+        &self,
+        active: EditorMode,
+        gesture: GestureKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut bar = div()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(rgba(0xffff_ff0a))
+            .flex()
+            .items_center()
+            .gap(px(2.0));
+
+        for (mode, id, label_key) in [
+            (EditorMode::Key, "mode-key", "editor.mode.key"),
+            (EditorMode::Mic, "mode-mic", "editor.mode.mic"),
+            (EditorMode::Shell, "mode-shell", "editor.mode.shell"),
+            (EditorMode::None, "mode-none", "editor.mode.none"),
+        ] {
+            let selected = active == mode;
+            bar = bar.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        rgb(0x0021_2631)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .text_center()
+                    .text_xs()
+                    .text_color(if selected {
+                        rgb(0x00ee_f1f6)
+                    } else {
+                        rgb(0x008a_94a6)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(ed) = this.editor.as_mut() {
+                            ed.mode = mode;
+                            ed.pending_mods.clear();
+                            ed.recording_key = mode == EditorMode::Key;
+                            window.focus(&this.focus_handle, cx);
+                            if mode == EditorMode::None {
+                                this.apply_binding(gesture, Action::None);
+                            } else if mode == EditorMode::Mic {
+                                let act = BindingEditorState::mic_action(gesture, ed.mic_choice);
+                                this.apply_binding(gesture, act);
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.i18n.t(label_key).to_owned()),
+            );
+        }
+        bar
+    }
+
+    fn render_key_recorder(
+        &self,
+        editor: &BindingEditorState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = if editor.recording_key {
+            if editor.pending_mods.is_empty() {
+                self.i18n.t("editor.recording_key").to_owned()
+            } else {
+                format!("{} + …", format_evdev_keys(&editor.pending_mods))
+            }
+        } else if editor.keys.is_empty() {
+            self.i18n.t("editor.record_idle").to_owned()
         } else {
-            self.i18n.t("inspector.learn_mode")
+            format_evdev_keys(&editor.keys)
+        };
+
+        div()
+            .id("key-recorder-box")
+            .w_full()
+            .py(px(10.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(if editor.recording_key {
+                rgba(0xf59e_0b18)
+            } else {
+                rgba(0xffff_ff0a)
+            })
+            .border_1()
+            .border_color(if editor.recording_key {
+                rgb(0x00f5_9e0b)
+            } else {
+                rgba(0xffff_ff1e)
+            })
+            .text_center()
+            .text_xs()
+            .text_color(if editor.recording_key {
+                rgb(0x00fb_bf24)
+            } else {
+                rgb(0x00ee_f1f6)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(ed) = this.editor.as_mut() {
+                    ed.recording_key = !ed.recording_key;
+                    ed.pending_mods.clear();
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }))
+            .child(label)
+    }
+
+    fn render_mic_picker(
+        &self,
+        gesture: GestureKind,
+        current: MicChoice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = div().flex().items_center().gap(px(8.0));
+        for (choice, id, label_key) in [
+            (MicChoice::Capture, "mic-capture", "action.mic.capture"),
+            (MicChoice::Mute, "mic-mute", "action.mic.mute"),
+            (
+                MicChoice::ToggleVinput,
+                "mic-toggle-vinput",
+                "action.mic.toggle_vinput",
+            ),
+        ] {
+            let selected = current == choice;
+            row = row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(8.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(if selected {
+                        rgba(0x38bd_f824)
+                    } else {
+                        rgba(0xffff_ff08)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(0x0038_bdf8)
+                    } else {
+                        rgba(0xffff_ff12)
+                    })
+                    .text_center()
+                    .text_xs()
+                    .text_color(if selected {
+                        rgb(0x00ee_f1f6)
+                    } else {
+                        rgb(0x008a_94a6)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ed) = this.editor.as_mut() {
+                            ed.mic_choice = choice;
+                        }
+                        let act = BindingEditorState::mic_action(gesture, choice);
+                        this.apply_binding(gesture, act);
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(label_key).to_owned()),
+            );
+        }
+        row
+    }
+
+    fn render_shell_input(&self, input: &str) -> impl IntoElement {
+        let display = if input.is_empty() {
+            self.i18n.t("editor.shell_hint").to_owned()
+        } else {
+            format!("{input}_")
+        };
+        div()
+            .w_full()
+            .px(px(11.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(rgba(0xffff_ff0a))
+            .border_1()
+            .border_color(rgb(0x0038_bdf8))
+            .text_xs()
+            .text_color(if input.is_empty() {
+                rgb(0x005e_6778)
+            } else {
+                rgb(0x00ee_f1f6)
+            })
+            .child(display)
+    }
+
+    fn render_footer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let gain_db = self.current_instance().map_or(0.0, |i| i.gain_db);
+        div()
+            .pt(px(14.0))
+            .border_t_1()
+            .border_color(rgba(0xffff_ff12))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(rgb(0x008a_94a6))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.i18n.t("footer.gain").to_owned())
+                    .child(self.gain_step_button("gain-minus", "−", -1.5, cx))
+                    .child(
+                        div()
+                            .w(px(52.0))
+                            .text_center()
+                            .text_color(rgb(0x00ee_f1f6))
+                            .child(format!("{gain_db:+.1} dB")),
+                    )
+                    .child(self.gain_step_button("gain-plus", "+", 1.5, cx)),
+            )
+            .child(
+                div()
+                    .id("vinput-sync-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = !this.vinput_sync;
+                        this.vinput_sync = next;
+                        this.bridge.send(GuiCommand::VinputSync(next));
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t("footer.vinput_sync").to_owned())
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .bg(if self.vinput_sync {
+                                rgb(0x0038_bdf8)
+                            } else {
+                                rgba(0xffff_ff24)
+                            })
+                            .p(px(2.0))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .ml(if self.vinput_sync { px(16.0) } else { px(0.0) })
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x00ff_ffff)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sync_label = if self.syncing_registry {
+            self.i18n.t("library.syncing")
+        } else {
+            self.i18n.t("library.sync")
+        };
+        let search_display = if self.library_query.is_empty() {
+            self.i18n.t("library.search_hint").to_owned()
+        } else {
+            format!("{}_", self.library_query)
         };
 
         div()
             .flex_1()
             .h_full()
-            .p(px(24.0))
+            .px(px(28.0))
+            .pt(px(26.0))
+            .pb(px(22.0))
             .flex()
             .flex_col()
-            .gap(px(18.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
@@ -489,242 +1153,156 @@ impl VremoteAppView {
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x00f3_f5f8))
-                                            .child(btn_title.to_owned()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(0x0022_2a38))
-                                            .text_xs()
-                                            .text_color(rgb(0x007d_d3fc))
-                                            .child(self.selected_button.clone()),
-                                    ),
-                            )
-                            .child(div().text_xs().text_color(rgb(0x0088_92a4)).child(format!(
-                                "evdev: {evdev_name}  ·  {}",
-                                self.i18n.t("stage.click_hint")
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .id("learn-mode-btn")
-                            .px(px(14.0))
-                            .py(px(7.0))
-                            .rounded(px(8.0))
-                            .bg(if self.learning {
-                                rgb(0x003b_2a14)
-                            } else {
-                                rgb(0x0022_2836)
-                            })
-                            .border_1()
-                            .border_color(if self.learning {
-                                rgb(0x00f5_9e0b)
-                            } else {
-                                rgb(0x003b_82f6)
-                            })
-                            .text_xs()
-                            .text_color(rgb(0x00e5_eaf2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.learning;
-                                this.learning = next;
-                                let id = this
-                                    .current_instance()
-                                    .map(|i| i.instance_id.clone())
-                                    .unwrap_or_default();
-                                this.bridge.send(GuiCommand::LearnMode {
-                                    instance_id: id,
-                                    enabled: next,
-                                });
-                                cx.notify();
-                            }))
-                            .child(learn_label.to_owned()),
-                    ),
-            )
-            .child(self.render_gestures_card(profile))
-            .child(self.render_mic_card(cx))
-    }
-
-    fn render_gestures_card(&self, profile: Option<&Profile>) -> impl IntoElement {
-        let mut card = div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(0x001b_1f28))
-            .border_1()
-            .border_color(rgb(0x002b_3140))
-            .flex()
-            .flex_col()
-            .gap(px(10.0));
-
-        for (kind, key) in [
-            (GestureKind::Hold, "gesture.hold"),
-            (GestureKind::DoubleTap, "gesture.double_tap"),
-            (GestureKind::Tap, "gesture.tap"),
-        ] {
-            let action_text = profile
-                .and_then(|p| {
-                    p.input
-                        .bindings
-                        .iter()
-                        .find(|b| b.on == self.selected_button && b.gesture == kind)
-                })
-                .map_or_else(
-                    || self.i18n.t("action.unbound").to_owned(),
-                    |b| self.format_action(&b.action),
-                );
-
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .py(px(4.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x00e5_eaf2))
-                            .child(self.i18n.t(key).to_owned()),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x0022_2734))
-                            .text_xs()
-                            .text_color(rgb(0x007d_d3fc))
-                            .child(action_text),
-                    ),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x009a_a4b5))
-                    .child(self.i18n.t("inspector.section.gestures").to_owned()),
-            )
-            .child(card)
-    }
-
-    fn render_mic_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let gain_db = self.current_instance().map_or(0.0, |i| i.gain_db);
-        let vinput_label = if self.vinput_sync {
-            self.i18n.t("mic.vinput_sync.on")
-        } else {
-            self.i18n.t("mic.vinput_sync.off")
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x009a_a4b5))
-                    .child(self.i18n.t("inspector.section.mic").to_owned()),
-            )
-            .child(
-                div()
-                    .p(px(14.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(0x001b_1f28))
-                    .border_1()
-                    .border_color(rgb(0x002b_3140))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x00e5_eaf2))
-                                    .child(self.i18n.t("mic.gain").to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(self.gain_step_button("gain-minus", "−", -1.5, cx))
-                                    .child(
-                                        div()
-                                            .w(px(64.0))
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(rgb(0x007d_d3fc))
-                                            .child(format!("{gain_db:+.1} dB")),
-                                    )
-                                    .child(self.gain_step_button("gain-plus", "+", 1.5, cx)),
-                            ),
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x00ee_f1f6))
+                            .child(self.i18n.t("library.title").to_owned()),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(rgb(0x00e5_eaf2))
-                                    .child(self.i18n.t("mic.vinput_sync").to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .id("vinput-sync-toggle")
-                                    .px(px(12.0))
+                                    .id("sync-registry-btn")
+                                    .px(px(10.0))
                                     .py(px(5.0))
-                                    .rounded(px(8.0))
-                                    .bg(if self.vinput_sync {
-                                        rgb(0x001d_3557)
-                                    } else {
-                                        rgb(0x0022_2734)
-                                    })
-                                    .border_1()
-                                    .border_color(if self.vinput_sync {
-                                        rgb(0x0038_bdf8)
-                                    } else {
-                                        rgb(0x0034_3a49)
-                                    })
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0x38bd_f824))
                                     .text_xs()
-                                    .text_color(rgb(0x00e5_eaf2))
+                                    .text_color(rgb(0x00ee_f1f6))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = !this.vinput_sync;
-                                        this.vinput_sync = next;
-                                        this.bridge.send(GuiCommand::VinputSync(next));
+                                        if !this.syncing_registry {
+                                            this.syncing_registry = true;
+                                            this.bridge.send(GuiCommand::SyncRegistry);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(sync_label.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .id("close-library-btn")
+                                    .px(px(6.0))
+                                    .py(px(5.0))
+                                    .text_xs()
+                                    .text_color(rgb(0x008a_94a6))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_library = false;
+                                        this.library_query.clear();
                                         cx.notify();
                                     }))
-                                    .child(vinput_label.to_owned()),
+                                    .child(self.i18n.t("library.back").to_owned()),
                             ),
                     ),
             )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x001b_1f27))
+                    .border_1()
+                    .border_color(rgba(0xffff_ff1e))
+                    .text_xs()
+                    .text_color(if self.library_query.is_empty() {
+                        rgb(0x005e_6778)
+                    } else {
+                        rgb(0x00ee_f1f6)
+                    })
+                    .child(search_display),
+            )
+            .child(self.render_library_list(cx))
+    }
+
+    fn render_library_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_id = self.active_profile_id().to_owned();
+        let query = self.library_query.to_ascii_lowercase();
+
+        let mut list = div()
+            .rounded(px(12.0))
+            .bg(rgb(0x001b_1f27))
+            .border_1()
+            .border_color(rgba(0xffff_ff12))
+            .flex()
+            .flex_col();
+
+        let mut shown = 0_usize;
+        for (id, profile) in &self.profiles {
+            let title = self.i18n.remote_title(id).to_owned();
+            if !query.is_empty()
+                && !title.to_ascii_lowercase().contains(&query)
+                && !profile.meta.vendor.to_ascii_lowercase().contains(&query)
+                && !id.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let is_active = *id == active_id;
+            let id_owned = id.clone();
+
+            let mut row = div()
+                .id(SharedString::from(format!("lib-profile-{id}")))
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(inst) = this.instances.get_mut(this.selected_instance_idx) {
+                        inst.profile_id.clone_from(&id_owned);
+                        inst.profile_overridden = true;
+                        this.bridge.send(GuiCommand::SetProfile {
+                            instance_id: inst.instance_id.clone(),
+                            profile_id: id_owned.clone(),
+                        });
+                    }
+                    this.show_library = false;
+                    this.library_query.clear();
+                    cx.notify();
+                }));
+            if shown > 0 {
+                row = row.border_t_1().border_color(rgba(0xffff_ff12));
+            }
+            shown += 1;
+
+            row = row
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_sm().text_color(rgb(0x00ee_f1f6)).child(title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x008a_94a6))
+                                .child(format!("{} · {}", profile.meta.vendor, profile.meta.model)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if is_active {
+                            rgb(0x0034_d399)
+                        } else {
+                            rgb(0x0038_bdf8)
+                        })
+                        .child(if is_active {
+                            self.i18n.t("library.in_use").to_owned()
+                        } else {
+                            self.i18n.t("library.apply").to_owned()
+                        }),
+                );
+
+            list = list.child(row);
+        }
+
+        list
     }
 
     fn gain_step_button(
@@ -737,17 +1315,17 @@ impl VremoteAppView {
         let _ = self;
         div()
             .id(id)
-            .w(px(28.0))
-            .h(px(26.0))
+            .w(px(24.0))
+            .h(px(24.0))
             .rounded(px(6.0))
-            .bg(rgb(0x0025_2b38))
+            .bg(rgb(0x001b_1f27))
             .border_1()
-            .border_color(rgb(0x0036_3e50))
+            .border_color(rgba(0xffff_ff12))
             .flex()
             .items_center()
             .justify_center()
-            .text_sm()
-            .text_color(rgb(0x00e5_eaf2))
+            .text_xs()
+            .text_color(rgb(0x00ee_f1f6))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(inst) = this.instances.get_mut(this.selected_instance_idx) {
@@ -765,14 +1343,14 @@ impl VremoteAppView {
     fn format_action(&self, action: &Action) -> String {
         match action {
             Action::Mic { op } => match op {
-                MicActionOp::PushToTalk => self.i18n.t("action.mic.push_to_talk").to_owned(),
-                MicActionOp::ToggleCapture => self.i18n.t("action.mic.toggle_capture").to_owned(),
-                MicActionOp::ToggleMute => self.i18n.t("action.mic.toggle_mute").to_owned(),
+                MicActionOp::PushToTalk | MicActionOp::ToggleCapture => {
+                    self.i18n.t("action.mic.capture").to_owned()
+                }
+                MicActionOp::ToggleMute => self.i18n.t("action.mic.mute").to_owned(),
+                MicActionOp::ToggleVinputSync => self.i18n.t("action.mic.toggle_vinput").to_owned(),
             },
-            Action::Key { keys } => format!("{}: {}", self.i18n.t("action.key"), keys.join(" + ")),
-            Action::Shell { command } => {
-                format!("{}: {}", self.i18n.t("action.shell"), command.join(" "))
-            }
+            Action::Key { keys } => format_evdev_keys(keys),
+            Action::Shell { command } => command.join(" "),
             Action::None => self.i18n.t("action.unbound").to_owned(),
         }
     }
@@ -781,20 +1359,15 @@ impl VremoteAppView {
 impl Render for VremoteAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .size_full()
-            .bg(rgb(0x0013_161c))
-            .text_color(rgb(0x00e5_eaf2))
+            .bg(rgb(0x0014_171d))
+            .text_color(rgb(0x00ee_f1f6))
             .flex()
-            .flex_col()
-            .child(self.render_header(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .child(self.render_stage(cx))
-                    .child(self.render_inspector(cx)),
-            )
+            .child(self.render_stage(cx))
+            .child(self.render_right_pane(cx))
     }
 }
 
@@ -835,14 +1408,20 @@ fn load_cached_profiles_and_layouts() -> (
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
-        cx.open_window(
+        cx.activate(true);
+        let bounds = Bounds::centered(None, size(px(840.0), px(580.0)), cx);
+        let task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..WindowOptions::default()
             },
             |_, cx| cx.new(VremoteAppView::new),
-        )
+        );
+        cx.spawn(async move |_| {
+            if let Err(err) = task.await {
+                eprintln!("vremote-gui: open_window failed: {err:?}");
+            }
+        })
         .detach();
     });
 }

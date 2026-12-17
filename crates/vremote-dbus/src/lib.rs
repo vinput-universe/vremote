@@ -100,6 +100,21 @@ pub trait VremoteDaemon {
     /// Toggle optional `org.vinput.Daemon` voice-capture linkage.
     fn set_vinput_sync(&self, enabled: bool) -> zbus::Result<()>;
 
+    /// Get JSON-encoded per-instance binding overrides (`Vec<Binding>`).
+    fn get_instance_bindings(&self, instance_id: &str) -> zbus::Result<String>;
+
+    /// Set or override a single `(target, gesture)` binding for an instance and persist it.
+    fn set_instance_binding(
+        &self,
+        instance_id: &str,
+        target: &str,
+        gesture: &str,
+        action_json: &str,
+    ) -> zbus::Result<()>;
+
+    /// Clear all local binding overrides for an instance, restoring profile defaults.
+    fn reset_instance_bindings(&self, instance_id: &str) -> zbus::Result<()>;
+
     /// Emitted when overall daemon status transitions.
     #[zbus(signal)]
     fn status_changed(&self, status: String) -> zbus::Result<()>;
@@ -115,6 +130,10 @@ pub trait VremoteDaemon {
     /// Emitted at ~30 Hz during voice capture (and once with `active=false` on stop).
     #[zbus(signal)]
     fn audio_level(&self, instance_id: String, active: bool, rms_db: f64) -> zbus::Result<()>;
+
+    /// Emitted when `vinput_sync` changes (from GUI, CLI, or a bound remote button).
+    #[zbus(signal)]
+    fn vinput_sync_changed(&self, enabled: bool) -> zbus::Result<()>;
 }
 
 #[cfg(test)]

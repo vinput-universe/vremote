@@ -222,6 +222,7 @@ pub enum MicActionOp {
     PushToTalk,
     ToggleCapture,
     ToggleMute,
+    ToggleVinputSync,
 }
 
 /// Action executed when a binding triggers.

@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 use vremote_core::gesture::{GestureEvent, GestureFsm, GestureTiming};
 use vremote_core::profile::{
-    Action, Binding, BusType, DeviceFingerprint, GestureKind, InstanceId, Profile,
+    Action, Binding, BusType, DeviceFingerprint, GestureKind, InstanceId, MicActionOp, Profile,
     select_best_profile,
 };
 use vremote_dbus::ButtonEventPayload;
@@ -363,19 +363,30 @@ async fn dispatch_gestures(
         if learning {
             continue;
         }
-        for binding in bindings {
-            if binding.on == evt.target && binding.gesture == evt.kind {
-                execute_action(&binding.action, uinput).await;
-            }
+        if let Some(action) =
+            daemon_state.resolve_action(instance_id, &evt.target, evt.kind, bindings)
+        {
+            execute_action(&action, daemon_state, uinput).await;
         }
     }
 }
 
-async fn execute_action(action: &Action, uinput: Option<&Arc<Mutex<VirtualDevice>>>) {
+async fn execute_action(
+    action: &Action,
+    daemon_state: &Arc<DaemonState>,
+    uinput: Option<&Arc<Mutex<VirtualDevice>>>,
+) {
     match action {
-        Action::Mic { op } => {
-            info!(?op, "Mic gesture action triggered");
-        }
+        Action::Mic { op } => match op {
+            MicActionOp::ToggleVinputSync => {
+                let next = !daemon_state.vinput_sync();
+                daemon_state.set_vinput_sync(next);
+                info!(enabled = next, "Toggled vinput_sync via remote button");
+            }
+            other => {
+                info!(op = ?other, "Mic gesture action triggered");
+            }
+        },
         Action::Key { keys } => {
             let Some(uinput_dev) = uinput else {
                 warn!("Skipping key action {:?}: /dev/uinput unavailable", keys);

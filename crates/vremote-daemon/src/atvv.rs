@@ -2,6 +2,8 @@
 //! and Google Android TV Voice (ATVV v0.4/v1.0) audio streaming over GATT.
 
 use std::collections::HashSet;
+use std::io::{PipeWriter, Write};
+use std::os::fd::OwnedFd as StdOwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -359,6 +361,8 @@ struct AtvvSessionState {
     rx_accum: Vec<u8>,
     pcm_buf: Vec<i16>,
     upsample_buf: Vec<i16>,
+    pcm_bytes: Vec<u8>,
+    vinput_pipe: Option<PipeWriter>,
     frame_count: u64,
 }
 
@@ -411,6 +415,8 @@ async fn run_atvv_session(
         rx_accum: Vec::with_capacity(256),
         pcm_buf: Vec::with_capacity(512),
         upsample_buf: Vec::with_capacity(512),
+        pcm_bytes: Vec::with_capacity(1024),
+        vinput_pipe: None,
         frame_count: 0,
     };
 
@@ -506,8 +512,8 @@ async fn handle_ctl_packet(
                 state.rx_accum.clear();
                 state.decoder.reset(0, 0);
                 state.frame_count = 0;
+                state.vinput_pipe = start_vinput_stream(daemon_state.vinput_sync());
                 daemon_state.update_instance(instance_id, |i| i.active_audio = true);
-                notify_vinput_sync(daemon_state.vinput_sync(), true);
             } else {
                 warn!(instance = %instance_id, "ATVV AUDIO_START ignored: virtual mic busy");
             }
@@ -516,14 +522,16 @@ async fn handle_ctl_packet(
             info!(instance = %instance_id, frames = state.frame_count, "ATVV AUDIO_STOP");
             state.mic_active = false;
             state.rx_accum.clear();
+            // Dropping the pipe writer sends EOF to `org.vinput.Daemon.TranscribeStream`.
+            state.vinput_pipe = None;
             mic.release(instance_id);
             daemon_state.update_instance(instance_id, |i| i.active_audio = false);
             daemon_state.emit_audio_level(instance_id, false, -96.0);
-            notify_vinput_sync(daemon_state.vinput_sync(), false);
         }
         CTL_MIC_OPEN_ERROR => {
             warn!(instance = %instance_id, raw = ?pkt, "ATVV MIC_OPEN_ERROR");
             state.mic_active = false;
+            state.vinput_pipe = None;
             mic.release(instance_id);
             daemon_state.update_instance(instance_id, |i| i.active_audio = false);
             daemon_state.emit_audio_level(instance_id, false, -96.0);
@@ -688,6 +696,17 @@ fn decode_and_push_frame(
     let gain_db = daemon_state.effective_gain_db(instance_id, profile.audio.default_gain_db);
     apply_gain_db(out_samples, gain_db);
     let pushed = mic.push_samples(instance_id, out_samples);
+    if let Some(writer) = state.vinput_pipe.as_mut() {
+        state.pcm_bytes.clear();
+        state.pcm_bytes.reserve(out_samples.len() * 2);
+        for &s in out_samples.iter() {
+            state.pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Err(err) = writer.write_all(&state.pcm_bytes) {
+            warn!(instance = %instance_id, "vinput_sync PCM pipe closed: {err}");
+            state.vinput_pipe = None;
+        }
+    }
     state.frame_count += 1;
 
     let level_db = rms_db(out_samples);
@@ -706,28 +725,37 @@ fn decode_and_push_frame(
     }
 }
 
-fn notify_vinput_sync(enabled: bool, start: bool) {
+fn start_vinput_stream(enabled: bool) -> Option<PipeWriter> {
     if !enabled {
-        return;
+        return None;
     }
-    let method = if start {
-        "StartRecording"
-    } else {
-        "StopRecording"
+    let (reader, writer) = match std::io::pipe() {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!("vinput_sync: failed to create PCM pipe: {err}");
+            return None;
+        }
     };
+    let read_fd = zbus::zvariant::OwnedFd::from(StdOwnedFd::from(reader));
     tokio::spawn(async move {
-        if let Ok(conn) = zbus::Connection::session().await
-            && let Err(err) = conn
-                .call_method(
-                    Some("org.vinput.Daemon"),
-                    "/org/vinput/Daemon",
-                    Some("org.vinput.Daemon"),
-                    method,
-                    &(),
-                )
-                .await
+        let Ok(conn) = zbus::Connection::session().await else {
+            warn!("vinput_sync: session D-Bus unavailable");
+            return;
+        };
+        // `org.vinput.Daemon.TranscribeStream(fd: h, scene_id: s, ime: b) -> s`
+        // consumes raw 16 kHz mono S16_LE PCM directly from `fd` and commits via IME on EOF.
+        if let Err(err) = conn
+            .call_method(
+                Some("org.vinput.Daemon"),
+                "/org/vinput/Daemon",
+                Some("org.vinput.Daemon"),
+                "TranscribeStream",
+                &(read_fd, "", true),
+            )
+            .await
         {
-            debug!("vinput_sync {method} skipped: {err}");
+            warn!("vinput_sync TranscribeStream failed: {err}");
         }
     });
+    Some(writer)
 }

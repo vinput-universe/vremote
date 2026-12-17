@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
+use vremote_core::profile::{Action, Binding, GestureKind};
 use vremote_dbus::{BUS_NAME, ButtonEventPayload, DaemonStatus, OBJECT_PATH, RemoteInstanceInfo};
 use zbus::connection::Builder;
 use zbus::object_server::SignalEmitter;
@@ -77,6 +78,55 @@ impl VremoteDbusService {
         self.state.set_vinput_sync(enabled);
     }
 
+    fn get_instance_bindings(&self, instance_id: &str) -> fdo::Result<String> {
+        let bindings = self.state.get_binding_overrides(instance_id);
+        serde_json::to_string(&bindings)
+            .map_err(|e| fdo::Error::Failed(format!("serialize bindings: {e}")))
+    }
+
+    fn set_instance_binding(
+        &self,
+        instance_id: &str,
+        target: &str,
+        gesture: &str,
+        action_json: &str,
+    ) -> fdo::Result<()> {
+        let gesture_kind = match gesture {
+            "tap" => GestureKind::Tap,
+            "double_tap" => GestureKind::DoubleTap,
+            "hold" => GestureKind::Hold,
+            other => {
+                return Err(fdo::Error::InvalidArgs(format!("unknown gesture: {other}")));
+            }
+        };
+        let action: Action = serde_json::from_str(action_json)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("invalid action JSON: {e}")))?;
+        info!(
+            instance_id,
+            target,
+            gesture,
+            ?action,
+            "D-Bus SetInstanceBinding"
+        );
+        self.state
+            .set_binding_override(
+                instance_id,
+                Binding {
+                    on: target.to_owned(),
+                    gesture: gesture_kind,
+                    action,
+                },
+            )
+            .map_err(fdo::Error::Failed)
+    }
+
+    fn reset_instance_bindings(&self, instance_id: &str) -> fdo::Result<()> {
+        info!(instance_id, "D-Bus ResetInstanceBindings");
+        self.state
+            .reset_binding_overrides(instance_id)
+            .map_err(fdo::Error::Failed)
+    }
+
     #[zbus(signal)]
     async fn status_changed(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
 
@@ -99,6 +149,9 @@ impl VremoteDbusService {
         active: bool,
         rms_db: f64,
     ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn vinput_sync_changed(emitter: &SignalEmitter<'_>, enabled: bool) -> zbus::Result<()>;
 }
 
 /// Serve `org.vremote.Daemon` on the Session D-Bus until shutdown.
@@ -184,6 +237,9 @@ async fn emit_signal(emitter: &SignalEmitter<'_>, evt: DaemonEvent) {
             active,
             rms_db,
         } => VremoteDbusService::audio_level(emitter, &instance_id, active, rms_db).await,
+        DaemonEvent::VinputSyncChanged(enabled) => {
+            VremoteDbusService::vinput_sync_changed(emitter, enabled).await
+        }
     };
 
     if let Err(err) = result {
