@@ -126,7 +126,7 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: Setup mise and Rust toolchain
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Publish library crates to crates.io
         env:

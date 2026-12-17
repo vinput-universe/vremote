@@ -48,7 +48,7 @@ jobs:
             libfontconfig1-dev
 
       - name: Setup mise and Rust toolchain
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Run full CI suite
         run: mise run ci

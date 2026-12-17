@@ -153,7 +153,7 @@ jobs:
             libfontconfig1-dev
 
       - name: Setup mise and Rust toolchain
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Build release workspace
         run: mise exec -- cargo build --locked --release --workspace
@@ -205,7 +205,7 @@ jobs:
             libfontconfig1-dev
 
       - name: Setup mise and Rust toolchain
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Build release workspace
         run: mise exec -- cargo build --locked --release --workspace
