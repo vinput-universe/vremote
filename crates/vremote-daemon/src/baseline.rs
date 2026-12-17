@@ -1,6 +1,10 @@
-//! Built-in offline baseline profiles (fallback before `vinput-registry` sync).
+//! Load synced profiles from `~/.local/share/vremote/registry/resources/remotes/`
+//! with built-in offline baseline profiles as fallback.
 
-use tracing::warn;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use tracing::{info, warn};
 use vremote_core::profile::Profile;
 
 const XIAOMI_RC001_MS_TOML: &str = r#"
@@ -91,14 +95,49 @@ gesture = "hold"
 action = { type = "mic", op = "push_to_talk" }
 
 [[input.bindings]]
-on = "voice"
-gesture = "double_tap"
-action = { type = "mic", op = "toggle_mute" }
+on = "up"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_UP"] }
 
 [[input.bindings]]
-on = "home+right"
+on = "down"
 gesture = "tap"
-action = { type = "key", keys = ["KEY_LEFTALT", "KEY_TAB"] }
+action = { type = "key", keys = ["KEY_DOWN"] }
+
+[[input.bindings]]
+on = "left"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_LEFT"] }
+
+[[input.bindings]]
+on = "right"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_RIGHT"] }
+
+[[input.bindings]]
+on = "ok"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_ENTER"] }
+
+[[input.bindings]]
+on = "back"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_BACKSPACE"] }
+
+[[input.bindings]]
+on = "home"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_ESC"] }
+
+[[input.bindings]]
+on = "vol_up"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_VOLUMEUP"] }
+
+[[input.bindings]]
+on = "vol_down"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_VOLUMEDOWN"] }
 "#;
 
 const GENERIC_ATVV_TOML: &str = r#"
@@ -123,17 +162,56 @@ codec = { kind = "ima_adpcm", preferred_sample_rate = 16000 }
 grab = true
 "#;
 
-/// Load the built-in offline baseline profiles.
+/// Load synced profiles from `~/.local/share/vremote/registry/resources/remotes/`
+/// and merge built-in offline baseline profiles as fallback.
 pub fn load_baseline_profiles() -> Vec<Profile> {
-    let mut profiles = Vec::new();
+    let mut by_id = BTreeMap::new();
+
     for (name, raw) in [
         ("xiaomi/rc001_ms", XIAOMI_RC001_MS_TOML),
         ("generic/atvv", GENERIC_ATVV_TOML),
     ] {
         match Profile::from_toml_str(raw) {
-            Ok(p) => profiles.push(p),
+            Ok(p) => {
+                by_id.insert(p.meta.id.clone(), p);
+            }
             Err(err) => warn!("Failed to parse built-in profile {name}: {err}"),
         }
     }
-    profiles
+
+    // Override with any locally synced upstream registry profiles.
+    let remotes_root = registry_cache_dir().join("resources/remotes");
+    if let Ok(vendors) = std::fs::read_dir(&remotes_root) {
+        for vendor in vendors.flatten() {
+            let Ok(models) = std::fs::read_dir(vendor.path()) else {
+                continue;
+            };
+            for model in models.flatten() {
+                let path = model.path().join("profile.toml");
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    match Profile::from_toml_str(&text) {
+                        Ok(p) => {
+                            info!(id = %p.meta.id, path = %path.display(), "Loaded synced remote profile");
+                            by_id.insert(p.meta.id.clone(), p);
+                        }
+                        Err(err) => {
+                            warn!(path = %path.display(), "Ignoring invalid synced profile: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    by_id.into_values().collect()
+}
+
+fn registry_cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("vremote/registry");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/share/vremote/registry");
+    }
+    PathBuf::from(".vremote/registry")
 }

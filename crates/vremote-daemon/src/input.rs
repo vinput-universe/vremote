@@ -388,27 +388,7 @@ async fn execute_action(
             }
         },
         Action::Key { keys } => {
-            let Some(uinput_dev) = uinput else {
-                warn!("Skipping key action {:?}: /dev/uinput unavailable", keys);
-                return;
-            };
-            let codes: Vec<KeyCode> = keys
-                .iter()
-                .filter_map(|k| KeyCode::from_str(k).ok())
-                .collect();
-            if codes.is_empty() {
-                return;
-            }
-            let mut dev = uinput_dev.lock().await;
-            let press: Vec<InputEvent> =
-                codes.iter().map(|&c| InputEvent::new(1, c.0, 1)).collect();
-            let release: Vec<InputEvent> = codes
-                .iter()
-                .rev()
-                .map(|&c| InputEvent::new(1, c.0, 0))
-                .collect();
-            let _ = dev.emit(&press);
-            let _ = dev.emit(&release);
+            emit_virtual_keys(keys, uinput).await;
         }
         Action::Shell { command } => {
             if let Some((prog, args)) = command.split_first()
@@ -419,6 +399,37 @@ async fn execute_action(
         }
         Action::None => {}
     }
+}
+
+async fn emit_virtual_keys(keys: &[String], uinput: Option<&Arc<Mutex<VirtualDevice>>>) {
+    let Some(uinput_dev) = uinput else {
+        warn!("Skipping key action {:?}: /dev/uinput unavailable", keys);
+        return;
+    };
+    let codes: Vec<KeyCode> = keys
+        .iter()
+        .filter_map(|k| KeyCode::from_str(k).ok())
+        .collect();
+    if codes.is_empty() {
+        return;
+    }
+    let mut dev = uinput_dev.lock().await;
+    let press: Vec<InputEvent> = codes.iter().map(|&c| InputEvent::new(1, c.0, 1)).collect();
+    let release: Vec<InputEvent> = codes
+        .iter()
+        .rev()
+        .map(|&c| InputEvent::new(1, c.0, 0))
+        .collect();
+    if let Err(err) = dev.emit(&press) {
+        warn!("uinput press failed for {:?}: {err}", codes);
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    if let Err(err) = dev.emit(&release) {
+        warn!("uinput release failed for {:?}: {err}", codes);
+        return;
+    }
+    info!(?codes, "Emitted virtual key action");
 }
 
 fn create_virtual_keyboard() -> std::io::Result<VirtualDevice> {
