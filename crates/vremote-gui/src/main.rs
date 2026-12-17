@@ -5,14 +5,17 @@ mod dbus_bridge;
 mod keymap;
 mod svg_remote;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ModifiersChangedEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, WindowBounds, WindowOptions, div, img, px, rgb, rgba, size,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, canvas,
+    div, img, px, rgb, rgba, size,
 };
 use vremote_core::profile::{Action, Binding, GestureKind, MicActionOp, Profile};
 use vremote_dbus::RemoteInstanceInfo;
@@ -132,6 +135,7 @@ struct VremoteAppView {
     show_library: bool,
     library_query: String,
     syncing_registry: bool,
+    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl VremoteAppView {
@@ -177,6 +181,7 @@ impl VremoteAppView {
             show_library: false,
             library_query: String::new(),
             syncing_registry: false,
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 
@@ -587,49 +592,78 @@ impl VremoteAppView {
 
         let canvas_h = STAGE_SVG_HEIGHT;
         let canvas_w = canvas_h * layout.aspect_ratio;
+        let bounds_cell = Rc::clone(&self.canvas_bounds);
 
         let mut container = div()
+            .id("remote-svg-canvas")
             .relative()
             .w(px(canvas_w))
             .h(px(canvas_h))
-            .child(img(layout.image.clone()).w(px(canvas_w)).h(px(canvas_h)));
-
-        for (btn_id, rect) in &layout.buttons {
-            let is_selected = !self.show_library && self.selected_button == *btn_id;
-            let is_pressed = self.pressed_buttons.contains(btn_id);
-            let btn_id_owned = btn_id.clone();
-
-            let mut hitbox = div()
-                .id(SharedString::from(format!("svg-btn-{btn_id}")))
-                .absolute()
-                .left(px(rect.x * canvas_w))
-                .top(px(rect.y * canvas_h))
-                .w(px(rect.w * canvas_w))
-                .h(px(rect.h * canvas_h))
-                .rounded_full()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_library = false;
-                    if this.selected_button != btn_id_owned {
-                        this.selected_button.clone_from(&btn_id_owned);
-                        this.editor = None;
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, evt: &MouseDownEvent, _, cx| {
+                    let b = this.canvas_bounds.get();
+                    let w = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    if w <= 0.0 || h <= 0.0 {
+                        return;
                     }
-                    cx.notify();
-                }));
+                    let nx = (f32::from(evt.position.x) - f32::from(b.origin.x)) / w;
+                    let ny = (f32::from(evt.position.y) - f32::from(b.origin.y)) / h;
+                    let profile_id = this.active_profile_id().to_owned();
+                    if let Some(hit) = this
+                        .layouts
+                        .get(&profile_id)
+                        .and_then(|l| l.hit_test(nx, ny))
+                        .map(str::to_owned)
+                    {
+                        this.show_library = false;
+                        if this.selected_button != hit {
+                            this.selected_button = hit;
+                            this.editor = None;
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(img(layout.image.clone()).w(px(canvas_w)).h(px(canvas_h)))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
 
-            if is_pressed {
-                hitbox = hitbox
-                    .bg(rgba(0x34d3_9955))
-                    .border_2()
-                    .border_color(rgb(0x0034_d399));
+        for (btn_id, shape) in &layout.buttons {
+            let is_pressed = self.pressed_buttons.contains(btn_id);
+            let is_selected = !self.show_library && self.selected_button == *btn_id;
+            let overlay = if is_pressed {
+                Some(shape.pressed_image.clone())
             } else if is_selected {
-                hitbox = hitbox
-                    .bg(rgba(0x38bd_f828))
-                    .border_2()
-                    .border_color(rgb(0x0038_bdf8));
+                Some(shape.selected_image.clone())
+            } else {
+                None
+            };
+            if let Some(overlay_img) = overlay {
+                container = container.child(
+                    div()
+                        .absolute()
+                        .left(px(shape.rect.x * canvas_w))
+                        .top(px(shape.rect.y * canvas_h))
+                        .w(px(shape.rect.w * canvas_w))
+                        .h(px(shape.rect.h * canvas_h))
+                        .child(
+                            img(overlay_img)
+                                .w(px(shape.rect.w * canvas_w))
+                                .h(px(shape.rect.h * canvas_h)),
+                        ),
+                );
             }
-
-            container = container.child(hitbox);
         }
 
         container.into_any_element()

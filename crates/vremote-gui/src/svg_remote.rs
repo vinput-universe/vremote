@@ -1,5 +1,5 @@
 //! `usvg` + `resvg` loader that rasterizes `layout.svg` into a `HiDPI` `gpui::RenderImage`
-//! and extracts normalized bounding boxes for every `btn-<id>` and `mic-hole`.
+//! and pre-renders exact vector silhouettes + pixel-accurate hit masks for every `btn-<id>`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -7,9 +7,14 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use resvg::tiny_skia::{Pixmap, Transform};
+use resvg::tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, Pixmap, Stroke, Transform,
+};
 use resvg::usvg::{Node, Options, Resolvers, Tree};
 use smallvec::smallvec;
+
+const RENDER_SCALE: f32 = 2.0;
+const OVERLAY_PAD_SVG: f32 = 4.0;
 
 /// Normalized bounding box (`0.0..=1.0`) inside the SVG viewBox.
 #[derive(Debug, Clone, Copy)]
@@ -20,12 +25,60 @@ pub struct NormalizedRect {
     pub h: f32,
 }
 
+/// Pre-rendered vector highlight layers and exact hit-test mask for a single `btn-<id>`.
+#[derive(Clone)]
+pub struct RenderedButtonShape {
+    /// Padded normalized rect where `selected_image` and `pressed_image` should be placed.
+    pub rect: NormalizedRect,
+    /// Exact vector silhouette highlight when selected (sky blue).
+    pub selected_image: Arc<RenderImage>,
+    /// Exact vector silhouette highlight when physically pressed (emerald green).
+    pub pressed_image: Arc<RenderImage>,
+    /// Tight 1x SVG-unit alpha mask for exact point-in-shape hit testing.
+    mask_x: f32,
+    mask_y: f32,
+    mask_w: u32,
+    mask_h: u32,
+    mask: Vec<bool>,
+}
+
+impl std::fmt::Debug for RenderedButtonShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderedButtonShape")
+            .field("rect", &self.rect)
+            .field("mask_w", &self.mask_w)
+            .field("mask_h", &self.mask_h)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RenderedButtonShape {
+    /// Test whether an SVG-space coordinate `(sx, sy)` falls inside this button's exact shape.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn contains_svg_point(&self, sx: f32, sy: f32) -> bool {
+        let lx = sx - self.mask_x;
+        let ly = sy - self.mask_y;
+        if lx < 0.0 || ly < 0.0 {
+            return false;
+        }
+        let px_x = lx.floor() as u32;
+        let px_y = ly.floor() as u32;
+        if px_x >= self.mask_w || px_y >= self.mask_h {
+            return false;
+        }
+        let idx = (px_y * self.mask_w + px_x) as usize;
+        self.mask.get(idx).copied().unwrap_or(false)
+    }
+}
+
 /// Parsed & rasterized remote hardware layout ready for GPUI rendering.
 #[derive(Clone)]
 pub struct RenderedRemoteLayout {
     pub image: Arc<RenderImage>,
+    pub svg_w: f32,
+    pub svg_h: f32,
     pub aspect_ratio: f32,
-    pub buttons: BTreeMap<String, NormalizedRect>,
+    pub buttons: BTreeMap<String, RenderedButtonShape>,
 }
 
 impl std::fmt::Debug for RenderedRemoteLayout {
@@ -37,37 +90,232 @@ impl std::fmt::Debug for RenderedRemoteLayout {
     }
 }
 
-/// Load and rasterize a `layout.svg` file at 2x scale.
+impl RenderedRemoteLayout {
+    /// Hit-test a normalized canvas coordinate `(nx, ny)` in `0.0..=1.0` against exact vector masks.
+    pub fn hit_test(&self, nx: f32, ny: f32) -> Option<&str> {
+        let sx = nx * self.svg_w;
+        let sy = ny * self.svg_h;
+        for (id, shape) in &self.buttons {
+            if shape.contains_svg_point(sx, sy) {
+                return Some(id.as_str());
+            }
+        }
+        None
+    }
+}
+
+/// Load and rasterize a `layout.svg` file at 2x scale with exact per-button vector masks.
 pub fn load_remote_layout(svg_path: &Path) -> Option<RenderedRemoteLayout> {
     let svg_text = std::fs::read_to_string(svg_path).ok()?;
     parse_and_render_svg(&svg_text)
 }
 
-/// Parse an SVG string with `usvg`, extract `btn-*` & `mic-hole` geometry, and rasterize.
+/// Parse an SVG string with `usvg`, extract `btn-*` vector silhouettes, and rasterize.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
-    let tree = Tree::from_str(svg_text, &Options::default(), &Resolvers::default()).ok()?;
-    let size = tree.size();
+    let base_tree = Tree::from_str(svg_text, &Options::default(), &Resolvers::default()).ok()?;
+    let size = base_tree.size();
     let svg_w = size.width();
     let svg_h = size.height();
     if svg_w <= 0.0 || svg_h <= 0.0 {
         return None;
     }
 
-    let mut buttons = BTreeMap::new();
-    collect_semantic_nodes(tree.root(), svg_w, svg_h, &mut buttons);
+    // Preserve `fill="transparent"` hit-test sectors (like D-pad quadrants and volume rockers)
+    // when extracting vector silhouettes, since `usvg` prunes invisible zero-alpha paths.
+    let shape_svg = svg_text.replace(
+        "fill=\"transparent\"",
+        "fill=\"#000000\" fill-opacity=\"0.001\"",
+    );
+    let shape_tree =
+        Tree::from_str(&shape_svg, &Options::default(), &Resolvers::default()).unwrap_or(base_tree);
 
-    let scale = 2.0_f32;
-    let px_w = (svg_w * scale).ceil().max(1.0) as u32;
-    let px_h = (svg_h * scale).ceil().max(1.0) as u32;
+    let mut buttons = BTreeMap::new();
+    collect_button_shapes(shape_tree.root(), svg_w, svg_h, &mut buttons);
+
+    // Re-parse clean base tree for visual rendering (zero artifacts from 0.001 hit fills).
+    let visual_tree = Tree::from_str(svg_text, &Options::default(), &Resolvers::default()).ok()?;
+    let px_w = (svg_w * RENDER_SCALE).ceil().max(1.0) as u32;
+    let px_h = (svg_h * RENDER_SCALE).ceil().max(1.0) as u32;
     let mut pixmap = Pixmap::new(px_w, px_h)?;
     resvg::render(
-        &tree,
-        Transform::from_scale(scale, scale),
+        &visual_tree,
+        Transform::from_scale(RENDER_SCALE, RENDER_SCALE),
         &mut pixmap.as_mut(),
     );
 
-    // Unpremultiply tiny-skia RGBA and swizzle R/B to BGRA for GPUI `RenderImage`.
+    let render_image = pixmap_to_render_image(pixmap)?;
+
+    Some(RenderedRemoteLayout {
+        image: render_image,
+        svg_w,
+        svg_h,
+        aspect_ratio: svg_w / svg_h,
+        buttons,
+    })
+}
+
+fn collect_button_shapes(
+    group: &resvg::usvg::Group,
+    svg_w: f32,
+    svg_h: f32,
+    buttons: &mut BTreeMap<String, RenderedButtonShape>,
+) {
+    for node in group.children() {
+        let id = node.id();
+        if let Some(btn_id) = id.strip_prefix("btn-")
+            && let Some(shape) = build_button_shape(node, svg_w, svg_h)
+        {
+            buttons.insert(btn_id.to_owned(), shape);
+            continue;
+        }
+        if let Node::Group(child_group) = node {
+            collect_button_shapes(child_group, svg_w, svg_h, buttons);
+        }
+    }
+}
+
+fn collect_node_paths(node: &Node, filled_only: bool, out: &mut Vec<(SkiaPath, Transform)>) {
+    match node {
+        Node::Path(path) => {
+            if !filled_only || path.fill().is_some() {
+                let ts = path.abs_transform();
+                let skia_ts = Transform::from_row(ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty);
+                out.push((path.data().clone(), skia_ts));
+            }
+        }
+        Node::Group(group) => {
+            for child in group.children() {
+                collect_node_paths(child, filled_only, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn build_button_shape(node: &Node, svg_w: f32, svg_h: f32) -> Option<RenderedButtonShape> {
+    let mut paths = Vec::new();
+    collect_node_paths(node, true, &mut paths);
+    if paths.is_empty() {
+        collect_node_paths(node, false, &mut paths);
+    }
+    if paths.is_empty() {
+        return None;
+    }
+
+    let bbox = node.abs_bounding_box()?;
+    let left = (bbox.x() - OVERLAY_PAD_SVG).max(0.0);
+    let top = (bbox.y() - OVERLAY_PAD_SVG).max(0.0);
+    let right = (bbox.right() + OVERLAY_PAD_SVG).min(svg_w);
+    let bottom = (bbox.bottom() + OVERLAY_PAD_SVG).min(svg_h);
+    let pad_w = (right - left).max(1.0);
+    let pad_h = (bottom - top).max(1.0);
+
+    let selected_image = render_highlight_overlay(
+        &paths,
+        left,
+        top,
+        pad_w,
+        pad_h,
+        Color::from_rgba8(0x38, 0xbd, 0xf8, 0x36),
+        Color::from_rgba8(0x38, 0xbd, 0xf8, 0xf2),
+    )?;
+    let pressed_image = render_highlight_overlay(
+        &paths,
+        left,
+        top,
+        pad_w,
+        pad_h,
+        Color::from_rgba8(0x34, 0xd3, 0x99, 0x5c),
+        Color::from_rgba8(0x34, 0xd3, 0x99, 0xff),
+    )?;
+
+    // Build 1x SVG-unit exact hit mask.
+    let mask_x = bbox.x().floor();
+    let mask_y = bbox.y().floor();
+    let mask_w = (bbox.right().ceil() - mask_x).max(1.0) as u32;
+    let mask_h = (bbox.bottom().ceil() - mask_y).max(1.0) as u32;
+    let mut mask_pix = Pixmap::new(mask_w, mask_h)?;
+    let mut mask_paint = Paint::default();
+    mask_paint.set_color(Color::WHITE);
+    for (path, path_ts) in &paths {
+        let local_ts = path_ts.post_translate(-mask_x, -mask_y);
+        mask_pix.fill_path(path, &mask_paint, FillRule::Winding, local_ts, None);
+    }
+    let mask: Vec<bool> = mask_pix
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3] > 0)
+        .collect();
+
+    Some(RenderedButtonShape {
+        rect: NormalizedRect {
+            x: left / svg_w,
+            y: top / svg_h,
+            w: pad_w / svg_w,
+            h: pad_h / svg_h,
+        },
+        selected_image,
+        pressed_image,
+        mask_x,
+        mask_y,
+        mask_w,
+        mask_h,
+        mask,
+    })
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn render_highlight_overlay(
+    paths: &[(SkiaPath, Transform)],
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    fill_color: Color,
+    stroke_color: Color,
+) -> Option<Arc<RenderImage>> {
+    let px_w = (width * RENDER_SCALE).ceil().max(1.0) as u32;
+    let px_h = (height * RENDER_SCALE).ceil().max(1.0) as u32;
+    let mut pixmap = Pixmap::new(px_w, px_h)?;
+
+    let mut fill_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    fill_paint.set_color(fill_color);
+
+    let mut stroke_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    stroke_paint.set_color(stroke_color);
+
+    let stroke = Stroke {
+        width: 2.2,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    for (path, path_ts) in paths {
+        let local_ts = path_ts
+            .post_translate(-origin_x, -origin_y)
+            .post_scale(RENDER_SCALE, RENDER_SCALE);
+        pixmap.fill_path(path, &fill_paint, FillRule::Winding, local_ts, None);
+        pixmap.stroke_path(path, &stroke_paint, &stroke, local_ts, None);
+    }
+
+    pixmap_to_render_image(pixmap)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn pixmap_to_render_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
+    let px_w = pixmap.width();
+    let px_h = pixmap.height();
     let mut bgra = pixmap.take();
     for px in bgra.as_chunks_mut::<4>().0 {
         let a = px[3];
@@ -79,41 +327,34 @@ pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
         }
         px.swap(0, 2);
     }
-
     let img = RgbaImage::from_raw(px_w, px_h, bgra)?;
-    let render_image = Arc::new(RenderImage::new(smallvec![Frame::new(img)]));
-
-    Some(RenderedRemoteLayout {
-        image: render_image,
-        aspect_ratio: svg_w / svg_h,
-        buttons,
-    })
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
-fn collect_semantic_nodes(
-    group: &resvg::usvg::Group,
-    svg_w: f32,
-    svg_h: f32,
-    buttons: &mut BTreeMap<String, NormalizedRect>,
-) {
-    for node in group.children() {
-        let id = node.id();
-        if let Some(bbox) = node.abs_bounding_box()
-            && let Some(btn_id) = id.strip_prefix("btn-")
-        {
-            buttons.insert(
-                btn_id.to_owned(),
-                NormalizedRect {
-                    x: bbox.x() / svg_w,
-                    y: bbox.y() / svg_h,
-                    w: bbox.width() / svg_w,
-                    h: bbox.height() / svg_h,
-                },
-            );
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        if let Node::Group(child_group) = node {
-            collect_semantic_nodes(child_group, svg_w, svg_h, buttons);
+    #[test]
+    fn extracts_and_hit_tests_dpad_sectors_without_overlap() {
+        let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 640">
+          <g id="btn-up"><path d="M48.3 120.3 A59 59 0 0 1 131.7 120.3 L109.1 142.9 A27 27 0 0 0 70.9 142.9 Z" fill="transparent"/></g>
+          <g id="btn-down"><path d="M131.7 203.7 A59 59 0 0 1 48.3 203.7 L70.9 181.1 A27 27 0 0 0 109.1 181.1 Z" fill="transparent"/></g>
+          <g id="btn-left"><path d="M48.3 203.7 A59 59 0 0 1 48.3 120.3 L70.9 142.9 A27 27 0 0 0 70.9 181.1 Z" fill="transparent"/></g>
+          <g id="btn-right"><path d="M131.7 120.3 A59 59 0 0 1 131.7 203.7 L109.1 181.1 A27 27 0 0 0 109.1 142.9 Z" fill="transparent"/></g>
+          <g id="btn-ok"><circle cx="90" cy="162" r="27" fill="#232426"/></g>
+        </svg>
+        "##;
+        let layout = parse_and_render_svg(svg);
+        assert!(layout.is_some());
+        if let Some(layout) = layout {
+            assert_eq!(layout.buttons.len(), 5);
+            assert_eq!(layout.hit_test(90.0 / 180.0, 120.0 / 640.0), Some("up"));
+            assert_eq!(layout.hit_test(90.0 / 180.0, 204.0 / 640.0), Some("down"));
+            assert_eq!(layout.hit_test(48.0 / 180.0, 162.0 / 640.0), Some("left"));
+            assert_eq!(layout.hit_test(132.0 / 180.0, 162.0 / 640.0), Some("right"));
+            assert_eq!(layout.hit_test(90.0 / 180.0, 162.0 / 640.0), Some("ok"));
         }
     }
 }
