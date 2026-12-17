@@ -268,6 +268,7 @@ jobs:
             rpm-build \
             cargo \
             rust \
+            curl \
             clang-devel \
             dbus-devel \
             fontconfig-devel \
@@ -276,7 +277,15 @@ jobs:
             libxkbcommon-x11-devel \
             pipewire-devel \
             pkgconf-pkg-config \
-            wayland-devel
+            wayland-devel \
+            ca-certificates
+
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+              sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          ln -sf /usr/local/rustup/toolchains/*/bin/* /usr/local/bin/
+          rustc --version
+          cargo --version
 
       - name: Build RPM
         run: |
@@ -313,7 +322,7 @@ jobs:
 
       - name: Build Arch Linux package
         run: |
-          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig
+          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus bluez libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig
           useradd -m builder
           mkdir -p /tmp/arch-build
           version="${{ needs.prepare.outputs.version }}"
