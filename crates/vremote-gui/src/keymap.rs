@@ -83,20 +83,33 @@ pub fn gpui_key_to_evdev(key: &str) -> Option<String> {
     Some(mapped.to_owned())
 }
 
-/// Format a list of evdev `KEY_*` names into a compact human-readable shortcut label.
-pub fn format_evdev_keys(keys: &[String]) -> String {
-    keys.iter()
-        .map(|k| pretty_key_name(k))
-        .collect::<Vec<_>>()
-        .join(" + ")
+/// Toggle a modifier key code between its left and right evdev variants.
+/// Returns `None` for non-modifier keys.
+pub fn toggle_modifier_side(code: &str) -> Option<&'static str> {
+    match code {
+        "KEY_LEFTCTRL" => Some("KEY_RIGHTCTRL"),
+        "KEY_RIGHTCTRL" => Some("KEY_LEFTCTRL"),
+        "KEY_LEFTALT" => Some("KEY_RIGHTALT"),
+        "KEY_RIGHTALT" => Some("KEY_LEFTALT"),
+        "KEY_LEFTSHIFT" => Some("KEY_RIGHTSHIFT"),
+        "KEY_RIGHTSHIFT" => Some("KEY_LEFTSHIFT"),
+        "KEY_LEFTMETA" => Some("KEY_RIGHTMETA"),
+        "KEY_RIGHTMETA" => Some("KEY_LEFTMETA"),
+        _ => None,
+    }
 }
 
-fn pretty_key_name(code: &str) -> String {
+/// Format a single evdev `KEY_*` name into a compact human-readable label.
+pub fn pretty_key_name(code: &str) -> String {
     match code {
-        "KEY_LEFTCTRL" | "KEY_RIGHTCTRL" => "Ctrl".into(),
-        "KEY_LEFTALT" | "KEY_RIGHTALT" => "Alt".into(),
-        "KEY_LEFTSHIFT" | "KEY_RIGHTSHIFT" => "Shift".into(),
-        "KEY_LEFTMETA" | "KEY_RIGHTMETA" => "Super".into(),
+        "KEY_LEFTCTRL" => "L-Ctrl".into(),
+        "KEY_RIGHTCTRL" => "R-Ctrl".into(),
+        "KEY_LEFTALT" => "L-Alt".into(),
+        "KEY_RIGHTALT" => "R-Alt".into(),
+        "KEY_LEFTSHIFT" => "L-Shift".into(),
+        "KEY_RIGHTSHIFT" => "R-Shift".into(),
+        "KEY_LEFTMETA" => "L-Super".into(),
+        "KEY_RIGHTMETA" => "R-Super".into(),
         "KEY_ENTER" => "Enter".into(),
         "KEY_BACKSPACE" => "Backspace".into(),
         "KEY_ESC" => "Esc".into(),
@@ -110,6 +123,14 @@ fn pretty_key_name(code: &str) -> String {
         "KEY_VOLUMEDOWN" => "Vol-".into(),
         other => other.strip_prefix("KEY_").unwrap_or(other).to_owned(),
     }
+}
+
+/// Format a list of evdev `KEY_*` names into a compact human-readable shortcut label.
+pub fn format_evdev_keys(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| pretty_key_name(k))
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 #[cfg(test)]
@@ -130,7 +151,16 @@ mod tests {
 
     #[test]
     fn formats_pretty_combo() {
-        let keys = vec!["KEY_LEFTCTRL".into(), "KEY_LEFTALT".into(), "KEY_V".into()];
-        assert_eq!(format_evdev_keys(&keys), "Ctrl + Alt + V");
+        let keys = vec!["KEY_LEFTCTRL".into(), "KEY_RIGHTALT".into(), "KEY_V".into()];
+        assert_eq!(format_evdev_keys(&keys), "L-Ctrl + R-Alt + V");
+        assert_eq!(
+            toggle_modifier_side("KEY_LEFTSHIFT"),
+            Some("KEY_RIGHTSHIFT")
+        );
+        assert_eq!(
+            toggle_modifier_side("KEY_RIGHTSHIFT"),
+            Some("KEY_LEFTSHIFT")
+        );
+        assert_eq!(toggle_modifier_side("KEY_A"), None);
     }
 }

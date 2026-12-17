@@ -22,7 +22,10 @@ use vremote_dbus::RemoteInstanceInfo;
 
 use crate::app_i18n::{AppLocale, GuiI18n, registry_cache_dir};
 use crate::dbus_bridge::{DbusBridge, GuiBackendEvent, GuiCommand};
-use crate::keymap::{format_evdev_keys, keystroke_to_evdev, modifiers_to_evdev};
+use crate::keymap::{
+    format_evdev_keys, keystroke_to_evdev, modifiers_to_evdev, pretty_key_name,
+    toggle_modifier_side,
+};
 use crate::svg_remote::{RenderedRemoteLayout, load_remote_layout};
 
 const STAGE_SVG_HEIGHT: f32 = 416.0;
@@ -977,40 +980,88 @@ impl VremoteAppView {
             format_evdev_keys(&editor.keys)
         };
 
-        div()
-            .id("key-recorder-box")
-            .w_full()
-            .py(px(10.0))
-            .px(px(12.0))
-            .rounded(px(8.0))
-            .bg(if editor.recording_key {
-                rgba(0xf59e_0b18)
-            } else {
-                rgba(0xffff_ff0a)
-            })
-            .border_1()
-            .border_color(if editor.recording_key {
-                rgb(0x00f5_9e0b)
-            } else {
-                rgba(0xffff_ff1e)
-            })
-            .text_center()
-            .text_xs()
-            .text_color(if editor.recording_key {
-                rgb(0x00fb_bf24)
-            } else {
-                rgb(0x00ee_f1f6)
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(ed) = this.editor.as_mut() {
-                    ed.recording_key = !ed.recording_key;
-                    ed.pending_mods.clear();
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
+        let mut wrap = div().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .id("key-recorder-box")
+                .w_full()
+                .py(px(10.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(if editor.recording_key {
+                    rgba(0xf59e_0b18)
+                } else {
+                    rgba(0xffff_ff0a)
+                })
+                .border_1()
+                .border_color(if editor.recording_key {
+                    rgb(0x00f5_9e0b)
+                } else {
+                    rgba(0xffff_ff1e)
+                })
+                .text_center()
+                .text_xs()
+                .text_color(if editor.recording_key {
+                    rgb(0x00fb_bf24)
+                } else {
+                    rgb(0x00ee_f1f6)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.recording_key = !ed.recording_key;
+                        ed.pending_mods.clear();
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(label),
+        );
+
+        // Only when recorded keys include a modifier, show inline L/R flip pills for those modifiers.
+        if !editor.recording_key {
+            let mod_indices: Vec<(usize, String)> = editor
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| toggle_modifier_side(k).is_some())
+                .map(|(i, k)| (i, k.clone()))
+                .collect();
+            if !mod_indices.is_empty() {
+                let mut pills = div().flex().items_center().gap(px(6.0));
+                for (idx, code) in mod_indices {
+                    let pill_id = SharedString::from(format!("flip-mod-{idx}"));
+                    pills = pills.child(
+                        div()
+                            .id(pill_id)
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0x38bd_f81c))
+                            .border_1()
+                            .border_color(rgba(0x38bd_f855))
+                            .text_xs()
+                            .text_color(rgb(0x007d_d3fc))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ed) = this.editor.as_mut()
+                                    && let Some(slot) = ed.keys.get_mut(idx)
+                                    && let Some(flipped) = toggle_modifier_side(slot)
+                                {
+                                    flipped.clone_into(slot);
+                                    let gesture = ed.gesture;
+                                    let keys = ed.keys.clone();
+                                    this.apply_binding(gesture, Action::Key { keys });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!("{} ⇄", pretty_key_name(&code))),
+                    );
                 }
-            }))
-            .child(label)
+                wrap = wrap.child(pills);
+            }
+        }
+
+        wrap
     }
 
     fn render_mic_picker(
