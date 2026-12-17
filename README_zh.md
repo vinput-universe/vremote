@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="data/icons/hicolor/scalable/apps/vremote-gui.svg" width="96" height="96" alt="">
+
 # vremote
 
 **面向 Linux 生态的多设备语音遥控器后台服务、常驻 PipeWire 虚拟麦克风、CLI 与原生 GPUI 图形配置器**

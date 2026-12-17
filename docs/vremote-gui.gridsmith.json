@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "mode": "icon",
+  "grid": {"divisions": 12, "step": 0.1},
+  "shapes": [
+    {"id": "head", "type": "circle", "center": [0.5, 0.5], "r": "R/3"},
+    {"id": "axis", "type": "circle", "center": "head", "r": "head.r*2"},
+    {"id": "heel", "type": "circle", "center": {"on": "axis", "angle": 225}, "r": "head.r"},
+    {"id": "paper", "type": "rect", "corners": [[-12, -12], [12, 12]], "r": 5.2},
+    {"id": "bridge", "type": "points", "through": [{"on": "head", "angle": 135}, {"on": "head", "angle": -45}, {"on": "heel", "angle": -45}, {"on": "heel", "angle": 135}]},
+    {"id": "pad", "type": "circle", "center": "head", "r": 2.5},
+    {"id": "ok", "type": "circle", "center": "head", "r": "pad.r/2"},
+    {"id": "row_offset", "type": "circle", "center": "head", "r": 4.5},
+    {"id": "row", "type": "circle", "center": {"on": "row_offset", "angle": 225}, "r": "ok.r"},
+    {"id": "rocker_offset", "type": "circle", "center": "head", "r": 7},
+    {"id": "rocker", "type": "circle", "center": {"on": "rocker_offset", "angle": 225}, "r": "ok.r"},
+    {"id": "left", "type": "circle", "center": {"on": "row", "angle": 135}, "r": "R/16"},
+    {"id": "right", "type": "circle", "center": {"on": "row", "angle": -45}, "r": "left.r"},
+    {"id": "key", "type": "line", "from": {"on": "rocker", "angle": 135}, "to": {"on": "rocker", "angle": -45}},
+    {"id": "wave0", "type": "circle", "center": "head", "r": "R/2"},
+    {"id": "signal0", "type": "arc", "on": "wave0", "from": 7.5, "to": 82.5},
+    {"id": "wave1", "type": "circle", "center": "head", "r": 8.5},
+    {"id": "signal1", "type": "arc", "on": "wave1", "from": 7.5, "to": 82.5}
+  ],
+  "paint": [
+    {"fill": "paper", "color": "#f3eee2"},
+    {"fill": {"union": ["head", "bridge", "heel"]}, "color": "#1c1b19"},
+    {"fill": "pad", "color": "#f3eee2"},
+    {"fill": "ok", "color": "#1c1b19"},
+    {"fill": {"union": ["left", "right"]}, "color": "#f3eee2"},
+    {"stroke": ["key"], "width": "left.r*2", "color": "#f3eee2"},
+    {"stroke": ["signal0", "signal1"], "width": "left.r*2", "color": "#1c1b19"}
+  ]
+}

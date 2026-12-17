@@ -168,6 +168,7 @@ jobs:
           install -m755 target/release/vremote-gui "${stage}/bin/"
           install -m644 data/vremote-daemon.service "${stage}/share/systemd/user/"
           install -m644 data/vremote-gui.desktop "${stage}/share/applications/"
+          cp -R data/icons "${stage}/share/"
           install -m644 README.md README_zh.md "${stage}/"
           tar -czf "dist/${stage}.tar.gz" "${stage}"
 
@@ -226,6 +227,7 @@ jobs:
           install -m755 target/release/vremote-gui "${pkg_dir}/usr/bin/"
           install -m644 data/vremote-daemon.service "${pkg_dir}/usr/lib/systemd/user/"
           install -m644 data/vremote-gui.desktop "${pkg_dir}/usr/share/applications/"
+          cp -R data/icons "${pkg_dir}/usr/share/"
 
           cat > "${pkg_dir}/DEBIAN/control" <<EOF
           Package: vremote
@@ -342,7 +344,7 @@ jobs:
   publish:
     name: publish-github-release
     needs: [prepare, tarball, deb, rpm, arch]
-    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
+    if: success() && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -354,7 +356,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: release-assets
-        run: sha256sum * > SHA256SUMS
+        run: sha256sum -- * > SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

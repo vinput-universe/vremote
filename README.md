@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="data/icons/hicolor/scalable/apps/vremote-gui.svg" width="96" height="96" alt="">
+
 # vremote
 
 **General-purpose Linux voice remote daemon, persistent PipeWire virtual microphone, CLI, and native GPUI visual configurator**

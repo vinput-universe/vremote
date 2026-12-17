@@ -41,6 +41,7 @@ install -Dm755 target/release/vremote-daemon %{buildroot}%{_bindir}/vremote-daem
 install -Dm755 target/release/vremote-gui %{buildroot}%{_bindir}/vremote-gui
 install -Dm644 data/vremote-daemon.service %{buildroot}%{_userunitdir}/vremote-daemon.service
 install -Dm644 data/vremote-gui.desktop %{buildroot}%{_datadir}/applications/vremote-gui.desktop
+cp -R data/icons %{buildroot}%{_datadir}/
 
 %files
 %doc README.md README_zh.md
@@ -49,6 +50,8 @@ install -Dm644 data/vremote-gui.desktop %{buildroot}%{_datadir}/applications/vre
 %{_bindir}/vremote-gui
 %{_userunitdir}/vremote-daemon.service
 %{_datadir}/applications/vremote-gui.desktop
+%{_datadir}/icons/hicolor/*/apps/vremote-gui.png
+%{_datadir}/icons/hicolor/scalable/apps/vremote-gui.svg
 
 %changelog
 * Thu Dec 17 2026 xifan233 <xifan2333@gmail.com> - @VREMOTE_VERSION@-1

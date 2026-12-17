@@ -1552,6 +1552,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(840.0), px(580.0)), cx);
         let task = cx.open_window(
             WindowOptions {
+                app_id: Some("vremote-gui".into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..WindowOptions::default()
             },

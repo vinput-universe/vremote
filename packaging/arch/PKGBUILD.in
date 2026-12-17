@@ -33,5 +33,6 @@ package() {
   install -Dm755 target/release/vremote-gui "${pkgdir}/usr/bin/vremote-gui"
   install -Dm644 data/vremote-daemon.service "${pkgdir}/usr/lib/systemd/user/vremote-daemon.service"
   install -Dm644 data/vremote-gui.desktop "${pkgdir}/usr/share/applications/vremote-gui.desktop"
+  cp -R data/icons "${pkgdir}/usr/share/"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }
