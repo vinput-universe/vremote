@@ -24,6 +24,7 @@ vremote-core.workspace = true
 vremote-dbus.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = "0.13"
 zbus.workspace = true
 

@@ -19,6 +19,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use x11rb::connection::Connection as X11Connection;
 use x11rb::protocol::Event as X11Event;
 use x11rb::protocol::xproto::{
@@ -152,6 +153,7 @@ fn codes_to_names(codes: &[u16]) -> Vec<String> {
 struct WaylandCaptureState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -174,6 +176,7 @@ fn capture_wayland(tx: &mpsc::Sender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -
     let mut state = WaylandCaptureState {
         compositor: None,
         shm: None,
+        layer_shell: None,
         wm_base: None,
         seat: None,
         keyboard: None,
@@ -189,9 +192,7 @@ fn capture_wayland(tx: &mpsc::Sender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -
         return false;
     }
 
-    let (Some(compositor), Some(shm), Some(wm_base)) =
-        (&state.compositor, &state.shm, &state.wm_base)
-    else {
+    let (Some(compositor), Some(shm)) = (&state.compositor, &state.shm) else {
         return false;
     };
 
@@ -201,11 +202,40 @@ fn capture_wayland(tx: &mpsc::Sender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -
     let pool = shm.create_pool(shm_file.as_fd(), 16, &qh, ());
     let buffer = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
     let surface = compositor.create_surface(&qh, ());
-    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_title("vremote-key-capture".into());
-    toplevel.set_app_id("vremote-key-capture".into());
-    surface.commit();
+
+    // Prefer `zwlr_layer_shell_v1` Overlay (never enters tiling layout on Niri/Hyprland/Sway).
+    // Fall back to fixed-size `xdg_toplevel` on compositors without layer-shell (e.g. GNOME).
+    let _role_guard: (
+        Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+        Option<(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel)>,
+    ) = if let Some(layer_shell) = &state.layer_shell {
+        let layer_surface = layer_shell.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            "vremote-key-capture".into(),
+            &qh,
+            (),
+        );
+        layer_surface.set_size(2, 2);
+        layer_surface.set_exclusive_zone(0);
+        layer_surface
+            .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        surface.commit();
+        (Some(layer_surface), None)
+    } else if let Some(wm_base) = &state.wm_base {
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("vremote-key-capture".into());
+        toplevel.set_app_id("vremote-key-capture".into());
+        toplevel.set_min_size(2, 2);
+        toplevel.set_max_size(2, 2);
+        surface.commit();
+        (None, Some((xdg_surface, toplevel)))
+    } else {
+        pool.destroy();
+        return false;
+    };
 
     state.surface = Some(surface);
     state.buffer = Some(buffer);
@@ -262,6 +292,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandCaptureState {
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(2), qh, ()));
                 }
@@ -270,6 +303,32 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandCaptureState {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandCaptureState {
+    fn event(
+        state: &mut Self,
+        layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
+                layer_surface.ack_configure(serial);
+                if let (Some(surface), Some(buffer)) = (&state.surface, &state.buffer) {
+                    surface.attach(Some(buffer), 0, 0);
+                    surface.commit();
+                }
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.done = true;
+                let _ = state.tx.send(CaptureUpdate::Cancelled);
+            }
+            _ => {}
         }
     }
 }
@@ -392,6 +451,7 @@ wayland_client::delegate_noop!(WaylandCaptureState: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(WaylandCaptureState: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(WaylandCaptureState: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(WaylandCaptureState: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(WaylandCaptureState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
 // ---------------------------------------------------------------------------
 // X11 backend (`KeyPress`/`KeyRelease` detail = Linux evdev code + 8)
