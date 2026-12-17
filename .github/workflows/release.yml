@@ -147,6 +147,7 @@ jobs:
             libdbus-1-dev \
             libpipewire-0.3-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libwayland-dev \
             libxcb1-dev \
             libfontconfig1-dev
@@ -198,6 +199,7 @@ jobs:
             libdbus-1-dev \
             libpipewire-0.3-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libwayland-dev \
             libxcb1-dev \
             libfontconfig1-dev
@@ -232,7 +234,7 @@ jobs:
           Priority: optional
           Architecture: ${arch}
           Maintainer: xifan233 <xifan2333@gmail.com>
-          Depends: bluez, dbus, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libwayland-client0, libxcb1, libfontconfig1
+          Depends: bluez, dbus, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libfontconfig1
           Description: Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and GPUI configurator
           EOF
 
@@ -271,6 +273,7 @@ jobs:
             fontconfig-devel \
             libxcb-devel \
             libxkbcommon-devel \
+            libxkbcommon-x11-devel \
             pipewire-devel \
             pkgconf-pkg-config \
             wayland-devel
@@ -310,7 +313,7 @@ jobs:
 
       - name: Build Arch Linux package
         run: |
-          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus libxkbcommon wayland libxcb fontconfig
+          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig
           useradd -m builder
           mkdir -p /tmp/arch-build
           version="${{ needs.prepare.outputs.version }}"

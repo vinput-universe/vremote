@@ -14,6 +14,7 @@ BuildRequires:  dbus-devel
 BuildRequires:  fontconfig-devel
 BuildRequires:  libxcb-devel
 BuildRequires:  libxkbcommon-devel
+BuildRequires:  libxkbcommon-x11-devel
 BuildRequires:  pipewire-devel
 BuildRequires:  pkgconfig
 BuildRequires:  wayland-devel
@@ -21,6 +22,7 @@ BuildRequires:  wayland-devel
 Requires:       bluez
 Requires:       dbus
 Requires:       pipewire
+Requires:       libxkbcommon-x11
 
 %description
 vremote is a general-purpose Linux daemon, persistent PipeWire virtual

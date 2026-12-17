@@ -42,6 +42,7 @@ jobs:
             libdbus-1-dev \
             libpipewire-0.3-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libwayland-dev \
             libxcb1-dev \
             libfontconfig1-dev

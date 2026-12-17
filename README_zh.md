@@ -65,7 +65,7 @@ sudo apt install ./vremote_*.deb
 
 ### 从源码构建
 
-需要 Rust >= 1.95（通过 `mise.toml` 管理）以及 Linux 开发库（`pipewire`、`dbus`、`wayland`、`xcb`、`xkbcommon`、`fontconfig`、`clang`）。
+需要 Rust >= 1.95（通过 `mise.toml` 管理）以及 Linux 开发库（`pipewire`、`dbus`、`wayland`、`xcb`、`xkbcommon`、`xkbcommon-x11`、`fontconfig`、`clang`）。
 
 ```bash
 git clone https://github.com/vinput-universe/vremote.git

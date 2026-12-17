@@ -65,7 +65,7 @@ sudo apt install ./vremote_*.deb
 
 ### Build from Source
 
-Requires Rust >= 1.95 (managed via `mise.toml`) and Linux development headers (`pipewire`, `dbus`, `wayland`, `xcb`, `xkbcommon`, `fontconfig`, `clang`).
+Requires Rust >= 1.95 (managed via `mise.toml`) and Linux development headers (`pipewire`, `dbus`, `wayland`, `xcb`, `xkbcommon`, `xkbcommon-x11`, `fontconfig`, `clang`).
 
 ```bash
 git clone https://github.com/vinput-universe/vremote.git
