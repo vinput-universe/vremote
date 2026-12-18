@@ -100,6 +100,10 @@ pub trait VremoteDaemon {
     /// Toggle optional `org.vinput.Daemon` voice-capture linkage.
     fn set_vinput_sync(&self, enabled: bool) -> zbus::Result<()>;
 
+    /// Register the caller's unique bus name for real-time audio level signals.
+    /// The daemon stops sending levels automatically when that peer disconnects.
+    fn set_audio_level_listener(&self, unique_name: &str) -> zbus::Result<()>;
+
     /// Get JSON-encoded per-instance binding overrides (`Vec<Binding>`).
     fn get_instance_bindings(&self, instance_id: &str) -> zbus::Result<String>;
 
@@ -127,7 +131,8 @@ pub trait VremoteDaemon {
     #[zbus(signal)]
     fn button_event(&self, event: ButtonEventPayload) -> zbus::Result<()>;
 
-    /// Emitted at ~15 Hz during voice capture (and once with `active=false` on stop).
+    /// Emitted at ~15 Hz during voice capture to registered GUI listeners
+    /// (and once with `active=false` on stop).
     #[zbus(signal)]
     fn audio_level(&self, instance_id: String, active: bool, rms_db: f64) -> zbus::Result<()>;
 

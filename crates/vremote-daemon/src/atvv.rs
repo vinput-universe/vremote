@@ -40,6 +40,9 @@ const CTL_MIC_OPEN_ERROR: u8 = 0x0C;
 const CODEC_ADPCM_8K: u16 = 0x0001;
 const CODEC_ADPCM_16K: u16 = 0x0002;
 
+const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(2);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
+
 /// Monitor BlueZ adapters and spawn per-device ATVV workers as remotes connect.
 pub async fn run_ble_manager(
     profiles: Arc<Vec<Profile>>,
@@ -179,6 +182,7 @@ async fn watch_device_lifecycle(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let addr = device.address();
+    let mut reconnect_delay = RECONNECT_MIN_DELAY;
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -225,20 +229,27 @@ async fn watch_device_lifecycle(
             }
         }
 
-        if wait_for_reconnect(&device, &mut shutdown_rx).await {
+        if wait_for_reconnect(&device, &mut shutdown_rx, &mut reconnect_delay).await {
             break;
         }
         debug!(%addr, "BLE device state changed; re-checking ATVV services");
     }
 }
 
-async fn wait_for_reconnect(device: &Device, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+async fn wait_for_reconnect(
+    device: &Device,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    reconnect_delay: &mut Duration,
+) -> bool {
     let Ok(events) = device.events().await else {
+        let delay = *reconnect_delay;
+        *reconnect_delay = next_reconnect_delay(delay);
         tokio::select! {
             _ = shutdown_rx.changed() => return *shutdown_rx.borrow(),
-            () = tokio::time::sleep(Duration::from_secs(2)) => return false,
+            () = tokio::time::sleep(delay) => return false,
         }
     };
+    *reconnect_delay = RECONNECT_MIN_DELAY;
     pin_mut!(events);
 
     loop {
@@ -724,21 +735,23 @@ fn decode_and_push_frame(
     // The meter is a visual indicator; ~15 Hz is smooth while avoiding a full
     // D-Bus delivery and GUI repaint for every other decoded frame.
     let emit_level = state.frame_count % 4 == 1;
-    let log_frame = state.frame_count == 1 || state.frame_count.is_multiple_of(15);
-    let level_db = (emit_level || log_frame).then(|| rms_db(out_samples));
-    if emit_level && let Some(level_db) = level_db {
+    let level_db = emit_level.then(|| rms_db(out_samples));
+    if let Some(level_db) = level_db {
         daemon_state.emit_audio_level(instance_id, true, level_db);
+        if state.frame_count == 1 {
+            info!(
+                instance = %instance_id,
+                seq,
+                pushed,
+                rms_db = %format_args!("{level_db:.1}"),
+                "ATVV first audio frame decoded"
+            );
+        }
     }
+}
 
-    if log_frame && let Some(level_db) = level_db {
-        info!(
-            instance = %instance_id,
-            seq,
-            pushed,
-            rms_db = format!("{level_db:.1}"),
-            "ATVV audio frame decoded"
-        );
-    }
+fn next_reconnect_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(RECONNECT_MAX_DELAY)
 }
 
 fn start_vinput_stream(enabled: bool) -> Option<PipeWriter> {
@@ -774,4 +787,23 @@ fn start_vinput_stream(enabled: bool) -> Option<PipeWriter> {
         }
     });
     Some(writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_delay_doubles_and_caps() {
+        let mut delay = RECONNECT_MIN_DELAY;
+        assert_eq!(delay, Duration::from_secs(2));
+        delay = next_reconnect_delay(delay);
+        assert_eq!(delay, Duration::from_secs(4));
+        delay = next_reconnect_delay(delay);
+        assert_eq!(delay, Duration::from_secs(8));
+        let mut capped = Duration::from_secs(40);
+        capped = next_reconnect_delay(capped);
+        assert_eq!(capped, RECONNECT_MAX_DELAY);
+        assert_eq!(next_reconnect_delay(capped), RECONNECT_MAX_DELAY);
+    }
 }

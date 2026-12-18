@@ -122,6 +122,10 @@ async fn run_dbus_loop(
             && let (Ok(status), Ok(instances)) =
                 (proxy.get_status().await, proxy.list_instances().await)
         {
+            if let Some(name) = conn.unique_name() {
+                // Older daemons ignore this unknown method and keep broadcasting levels.
+                let _ = proxy.set_audio_level_listener(name).await;
+            }
             let instance_ids: Vec<String> =
                 instances.iter().map(|i| i.instance_id.clone()).collect();
             let _ = events_tx.send(GuiBackendEvent::Snapshot { status, instances });

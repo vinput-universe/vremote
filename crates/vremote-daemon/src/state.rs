@@ -1,6 +1,6 @@
 //! Thread-safe runtime state shared between BLE, evdev, PipeWire, and D-Bus.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,7 @@ pub struct DaemonState {
     learn_instance: RwLock<Option<String>>,
     last_status: RwLock<String>,
     vinput_sync: AtomicBool,
+    audio_level_listeners: RwLock<HashSet<String>>,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
 
@@ -52,6 +53,7 @@ impl DaemonState {
             learn_instance: RwLock::new(None),
             last_status: RwLock::new("idle".into()),
             vinput_sync: AtomicBool::new(false),
+            audio_level_listeners: RwLock::new(HashSet::new()),
             events_tx,
         }
     }
@@ -340,8 +342,35 @@ impl DaemonState {
         let _ = self.events_tx.send(DaemonEvent::ButtonEvent(event));
     }
 
-    /// Emit a real-time audio RMS level event.
+    /// Register a connected peer that wants real-time audio level updates.
+    pub fn add_audio_listener(&self, unique_name: &str) {
+        if unique_name.is_empty() {
+            return;
+        }
+        if let Ok(mut listeners) = self.audio_level_listeners.write() {
+            listeners.insert(unique_name.to_owned());
+        }
+    }
+
+    /// Remove a peer whose bus connection closed or unregistered.
+    pub fn remove_audio_listener(&self, unique_name: &str) {
+        if let Ok(mut listeners) = self.audio_level_listeners.write() {
+            listeners.remove(unique_name);
+        }
+    }
+
+    /// Whether at least one peer currently consumes audio level events.
+    pub fn has_audio_listeners(&self) -> bool {
+        self.audio_level_listeners
+            .read()
+            .is_ok_and(|listeners| !listeners.is_empty())
+    }
+
+    /// Emit a real-time audio RMS level event to connected listeners.
     pub fn emit_audio_level(&self, instance_id: &InstanceId, active: bool, rms_db: f32) {
+        if !self.has_audio_listeners() {
+            return;
+        }
         let _ = self.events_tx.send(DaemonEvent::AudioLevel {
             instance_id: instance_id.as_str().to_owned(),
             active,
@@ -423,4 +452,47 @@ fn save_instance_bindings(instance_id: &str, bindings: Option<Vec<Binding>>) -> 
     }
     let body = toml::to_string_pretty(&ov).map_err(|e| format!("serialize override: {e}"))?;
     std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_level_events_require_a_connected_listener() {
+        let state = DaemonState::new("test", "vremote");
+        let mut rx = state.subscribe();
+        let id = InstanceId::new(
+            vremote_core::profile::BusType::Bluetooth,
+            "2717",
+            "32b8",
+            "00:11",
+        );
+
+        state.emit_audio_level(&id, true, -12.0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        state.add_audio_listener(":1.42");
+        assert!(state.has_audio_listeners());
+        state.emit_audio_level(&id, true, -12.0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonEvent::AudioLevel {
+                active: true,
+                rms_db,
+                ..
+            }) if (rms_db + 12.0).abs() < 0.001
+        ));
+
+        state.remove_audio_listener(":1.42");
+        assert!(!state.has_audio_listeners());
+        state.emit_audio_level(&id, false, -96.0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
 }

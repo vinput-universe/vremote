@@ -62,8 +62,10 @@ fn watch_evdev_dir(
     let mut buf = [MaybeUninit::uninit(); 4096];
     loop {
         let mut fds = [PollFd::new(inotify_fd, PollFlags::IN)];
+        // The timeout only re-checks for shutdown; using a short one here would
+        // add an idle wakeup every second for the lifetime of the daemon.
         let timeout = Timespec {
-            tv_sec: 1,
+            tv_sec: 60,
             tv_nsec: 0,
         };
         match poll(&mut fds, Some(&timeout)) {
