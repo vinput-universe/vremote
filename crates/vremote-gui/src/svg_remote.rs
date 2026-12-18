@@ -1,10 +1,9 @@
 //! `usvg` + `resvg` loader that rasterizes `layout.svg` into a `HiDPI` `gpui::RenderImage`
 //! and pre-renders exact vector silhouettes + pixel-accurate hit masks for every `btn-<id>`.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
@@ -26,15 +25,16 @@ pub struct NormalizedRect {
     pub h: f32,
 }
 
-/// Pre-rendered vector highlight layers and exact hit-test mask for a single `btn-<id>`.
+/// Vector geometry, lazily rendered highlight layers, and exact hit-test mask for one `btn-<id>`.
 #[derive(Clone)]
 pub struct RenderedButtonShape {
-    /// Padded normalized rect where `selected_image` and `pressed_image` should be placed.
+    /// Padded normalized rect where the highlight image should be placed.
     pub rect: NormalizedRect,
-    /// Exact vector silhouette highlight when selected (sky blue).
-    pub selected_image: Arc<RenderImage>,
-    /// Exact vector silhouette highlight when physically pressed (emerald green).
-    pub pressed_image: Arc<RenderImage>,
+    overlay_origin: (f32, f32),
+    overlay_size: (f32, f32),
+    paths: Vec<(SkiaPath, Transform)>,
+    selected_image: OnceLock<Option<Arc<RenderImage>>>,
+    pressed_image: OnceLock<Option<Arc<RenderImage>>>,
     /// Tight 1x SVG-unit alpha mask for exact point-in-shape hit testing.
     mask_x: f32,
     mask_y: f32,
@@ -54,6 +54,40 @@ impl std::fmt::Debug for RenderedButtonShape {
 }
 
 impl RenderedButtonShape {
+    /// Exact vector silhouette highlight when selected (sky blue), built on first use.
+    pub fn selected_image(&self) -> Option<Arc<RenderImage>> {
+        self.selected_image
+            .get_or_init(|| {
+                render_highlight_overlay(
+                    &self.paths,
+                    self.overlay_origin.0,
+                    self.overlay_origin.1,
+                    self.overlay_size.0,
+                    self.overlay_size.1,
+                    Color::from_rgba8(0x38, 0xbd, 0xf8, 0x36),
+                    Color::from_rgba8(0x38, 0xbd, 0xf8, 0xf2),
+                )
+            })
+            .clone()
+    }
+
+    /// Exact vector silhouette highlight when physically pressed (emerald green), built on first use.
+    pub fn pressed_image(&self) -> Option<Arc<RenderImage>> {
+        self.pressed_image
+            .get_or_init(|| {
+                render_highlight_overlay(
+                    &self.paths,
+                    self.overlay_origin.0,
+                    self.overlay_origin.1,
+                    self.overlay_size.0,
+                    self.overlay_size.1,
+                    Color::from_rgba8(0x34, 0xd3, 0x99, 0x5c),
+                    Color::from_rgba8(0x34, 0xd3, 0x99, 0xff),
+                )
+            })
+            .clone()
+    }
+
     /// Test whether an SVG-space coordinate `(sx, sy)` falls inside this button's exact shape.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn contains_svg_point(&self, sx: f32, sy: f32) -> bool {
@@ -105,25 +139,21 @@ impl RenderedRemoteLayout {
     }
 }
 
-/// Keep the SVG snapshot with its profile. Only rasterize when this model is shown.
+/// Keep the SVG snapshot with its profile; rasterization happens off the UI thread.
 #[derive(Debug)]
 pub struct RemoteLayout {
     svg: String,
-    rendered: OnceCell<Option<RenderedRemoteLayout>>,
 }
 
 impl RemoteLayout {
     pub fn load(path: &Path) -> Option<Self> {
         Some(Self {
             svg: std::fs::read_to_string(path).ok()?,
-            rendered: OnceCell::new(),
         })
     }
 
-    pub fn rendered(&self) -> Option<&RenderedRemoteLayout> {
-        self.rendered
-            .get_or_init(|| parse_and_render_svg(&self.svg))
-            .as_ref()
+    pub fn svg(&self) -> &str {
+        &self.svg
     }
 }
 
@@ -232,26 +262,7 @@ fn build_button_shape(node: &Node, svg_w: f32, svg_h: f32) -> Option<RenderedBut
     let pad_w = (right - left).max(1.0);
     let pad_h = (bottom - top).max(1.0);
 
-    let selected_image = render_highlight_overlay(
-        &paths,
-        left,
-        top,
-        pad_w,
-        pad_h,
-        Color::from_rgba8(0x38, 0xbd, 0xf8, 0x36),
-        Color::from_rgba8(0x38, 0xbd, 0xf8, 0xf2),
-    )?;
-    let pressed_image = render_highlight_overlay(
-        &paths,
-        left,
-        top,
-        pad_w,
-        pad_h,
-        Color::from_rgba8(0x34, 0xd3, 0x99, 0x5c),
-        Color::from_rgba8(0x34, 0xd3, 0x99, 0xff),
-    )?;
-
-    // Build 1x SVG-unit exact hit mask.
+    // Build 1x SVG-unit exact hit mask; highlight layers are rendered lazily.
     let mask_x = bbox.x().floor();
     let mask_y = bbox.y().floor();
     let mask_w = (bbox.right().ceil() - mask_x).max(1.0) as u32;
@@ -278,8 +289,11 @@ fn build_button_shape(node: &Node, svg_w: f32, svg_h: f32) -> Option<RenderedBut
             w: pad_w / svg_w,
             h: pad_h / svg_h,
         },
-        selected_image,
-        pressed_image,
+        overlay_origin: (left, top),
+        overlay_size: (pad_w, pad_h),
+        paths,
+        selected_image: OnceLock::new(),
+        pressed_image: OnceLock::new(),
         mask_x,
         mask_y,
         mask_w,
@@ -356,27 +370,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rasterizes_each_layout_once_on_first_use() -> Result<(), &'static str> {
-        let layout = RemoteLayout {
-            svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle id="btn-ok" cx="5" cy="5" r="4"/></svg>"#.into(),
-            rendered: OnceCell::new(),
+    fn rasterizes_button_overlays_lazily_and_caches_them() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle id="btn-ok" cx="5" cy="5" r="4"/></svg>"#;
+        let layout = parse_and_render_svg(svg);
+        assert!(layout.is_some(), "valid SVG should render");
+        let Some(layout) = layout else {
+            return;
         };
-        assert!(layout.rendered.get().is_none());
-        let first = layout.rendered().ok_or("missing layout")?;
-        let again = layout.rendered().ok_or("missing cached layout")?;
-        assert!(Arc::ptr_eq(&first.image, &again.image));
-        assert_eq!(again.hit_test(0.5, 0.5), Some("ok"));
-        Ok(())
+        let shape = layout.buttons.get("ok");
+        assert!(shape.is_some(), "circle should produce btn-ok");
+        let Some(shape) = shape else {
+            return;
+        };
+        assert_eq!(layout.hit_test(0.5, 0.5), Some("ok"));
+        assert!(shape.selected_image.get().is_none());
+        let first = shape.selected_image();
+        let second = shape.selected_image();
+        assert!(matches!((&first, &second), (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
+        assert!(shape.pressed_image().is_some());
     }
 
     #[test]
-    fn caches_invalid_layouts_until_the_registry_is_reloaded() {
-        let layout = RemoteLayout {
-            svg: "invalid".into(),
-            rendered: OnceCell::new(),
-        };
-        assert!(layout.rendered().is_none());
-        assert!(matches!(layout.rendered.get(), Some(None)));
+    fn invalid_svg_has_no_layout() {
+        assert!(parse_and_render_svg("invalid").is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -27,7 +28,7 @@ use crate::dbus_bridge::{DbusBridge, GuiBackendEvent, GuiCommand};
 use crate::keymap::{format_evdev_keys, pretty_key_name};
 use crate::raw_key_capture::{CaptureUpdate, start_raw_capture};
 use crate::service::{ServiceAction, ServiceStatus};
-use crate::svg_remote::{RemoteLayout, RenderedRemoteLayout};
+use crate::svg_remote::{RemoteLayout, RenderedRemoteLayout, parse_and_render_svg};
 
 const STAGE_SVG_HEIGHT: f32 = 416.0;
 
@@ -136,6 +137,10 @@ struct VremoteAppView {
     last_meter_notify: Option<Instant>,
     profiles: BTreeMap<String, Profile>,
     layouts: BTreeMap<String, RemoteLayout>,
+    rendered_layouts: BTreeMap<String, Arc<RenderedRemoteLayout>>,
+    pending_layouts: HashSet<String>,
+    failed_layouts: HashSet<String>,
+    layout_generation: u64,
     overrides: BTreeMap<String, Vec<Binding>>,
     editor: Option<BindingEditorState>,
     show_library: bool,
@@ -188,6 +193,10 @@ impl VremoteAppView {
             last_meter_notify: None,
             profiles,
             layouts,
+            rendered_layouts: BTreeMap::new(),
+            pending_layouts: HashSet::new(),
+            failed_layouts: HashSet::new(),
+            layout_generation: 0,
             overrides: BTreeMap::new(),
             editor: None,
             show_library: false,
@@ -371,6 +380,10 @@ impl VremoteAppView {
                 self.profiles = profiles;
                 self.layouts = layouts;
                 self.i18n = GuiI18n::load(self.i18n.locale());
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+                self.rendered_layouts.clear();
+                self.pending_layouts.clear();
+                self.failed_layouts.clear();
                 true
             }
         }
@@ -516,10 +529,55 @@ impl VremoteAppView {
         }
     }
 
-    fn active_layout(&self) -> Option<&RenderedRemoteLayout> {
-        self.layouts
-            .get(self.active_profile_id())
-            .and_then(RemoteLayout::rendered)
+    fn active_layout(&self) -> Option<Arc<RenderedRemoteLayout>> {
+        self.rendered_layouts.get(self.active_profile_id()).cloned()
+    }
+
+    /// Rasterize the active model off the UI thread on first use.
+    fn ensure_active_layout(&mut self, cx: &mut Context<Self>) {
+        let profile_id = self.active_profile_id().to_owned();
+        if self.rendered_layouts.contains_key(&profile_id)
+            || self.pending_layouts.contains(&profile_id)
+            || self.failed_layouts.contains(&profile_id)
+        {
+            return;
+        }
+        let Some(svg) = self.layouts.get(&profile_id).map(|l| l.svg().to_owned()) else {
+            self.failed_layouts.insert(profile_id);
+            return;
+        };
+        self.pending_layouts.insert(profile_id.clone());
+        let generation = self.layout_generation;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("vremote-layout".into())
+            .spawn(move || {
+                let _ = tx.send(parse_and_render_svg(&svg));
+            });
+        if spawned.is_err() {
+            self.pending_layouts.remove(&profile_id);
+            self.failed_layouts.insert(profile_id);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let rendered = rx.await.ok().flatten();
+            let _ = this.update(cx, |view, cx| {
+                if view.layout_generation != generation {
+                    return;
+                }
+                view.pending_layouts.remove(&profile_id);
+                match rendered {
+                    Some(layout) => {
+                        view.rendered_layouts.insert(profile_id, Arc::new(layout));
+                    }
+                    None => {
+                        view.failed_layouts.insert(profile_id);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -614,7 +672,7 @@ impl VremoteAppView {
                             .child(battery_text),
                     ),
             )
-            .child(self.render_remote_canvas(layout, cx))
+            .child(self.render_remote_canvas(layout.as_deref(), cx))
             .child(
                 div()
                     .w_full()
@@ -686,11 +744,10 @@ impl VremoteAppView {
                     }
                     let nx = (f32::from(evt.position.x) - f32::from(b.origin.x)) / w;
                     let ny = (f32::from(evt.position.y) - f32::from(b.origin.y)) / h;
-                    if let Some(hit) = this
+                    let hit = this
                         .active_layout()
-                        .and_then(|l| l.hit_test(nx, ny))
-                        .map(str::to_owned)
-                    {
+                        .and_then(|layout| layout.hit_test(nx, ny).map(str::to_owned));
+                    if let Some(hit) = hit {
                         this.show_library = false;
                         if this.selected_button != hit {
                             this.selected_button = hit;
@@ -716,9 +773,9 @@ impl VremoteAppView {
             let is_pressed = self.pressed_buttons.contains(btn_id);
             let is_selected = !self.show_library && self.selected_button == *btn_id;
             let overlay = if is_pressed {
-                Some(shape.pressed_image.clone())
+                shape.pressed_image()
             } else if is_selected {
-                Some(shape.selected_image.clone())
+                shape.selected_image()
             } else {
                 None
             };
@@ -1632,6 +1689,7 @@ fn toggle_switch(enabled: bool) -> impl IntoElement {
 
 impl Render for VremoteAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_active_layout(cx);
         let mut root = div()
             .relative()
             .track_focus(&self.focus_handle)
@@ -1711,6 +1769,8 @@ fn main() {
             WindowOptions {
                 app_id: Some("vremote-gui".into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                inactive_frame_interval: Some(Duration::from_millis(100)),
+                low_power_frame_interval: Some(Duration::from_millis(200)),
                 ..WindowOptions::default()
             },
             |_, cx| cx.new(VremoteAppView::new),

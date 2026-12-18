@@ -4,6 +4,14 @@
 
 调研方式：Exa deep search + `gh`（GitHub issues / PRs / 源码）。以下每条结论都给出来源；上游 benchmark 是 GPUI 自己的微基准，不等同于 vremote 的收益。
 
+## 已落地（GUI 第二轮，未提交）
+
+- `main.rs` / `svg_remote.rs`：`RemoteLayout` 只保存 SVG 源；首次显示型号时用独立线程执行 `parse_and_render_svg`，完成后通过 oneshot 回到 GPUI 主线程更新缓存并请求重绘，不再阻塞主线程约 20–25 ms（模型切换/首屏）。`RegistrySynced` 会递增 generation 并清空缓存，避免旧任务覆盖新配置。
+- `svg_remote.rs`：每个按键的选中/按下高亮矢量图改为 `OnceLock` 懒生成（首次选中/按下才渲染并缓存），不再在型号首次加载时预生成所有按键的两套图；命中蒙版和基础底图仍预生成。
+- `main.rs`：`WindowOptions` 显式设置 `inactive_frame_interval = 100ms`、`low_power_frame_interval = 200ms`（默认 30fps），减少失焦/低电量时重绘。
+- 暂缓：`AudioMeter` 拆分为独立 cached Entity。本地 `gpui 0.3.0` 的 cached 视图在父视图脏时受 `window.refreshing` 限制，且需要固定尺寸缓存样式，收益要等包含 #648 FrameRecord 的下一版 GPUI 才能完整发挥；不为了微小收益冒险改像素布局。
+- 验证：release GUI 与上一轮截图逐像素对比（11 个交互状态差异为 0；音频回放 stop 状态与初始状态差异为 0；active 截图仅有实时 dB/宽度差异）。
+
 ## 已确认的本地基线
 
 - 第一轮（`eb3279e` 内）：GUI 事件驱动后，离线空闲 CPU 4.41% → 0.83%，在线空闲 3.08% → 0.58%（Xvfb/llvmpipe，单核口径）。
