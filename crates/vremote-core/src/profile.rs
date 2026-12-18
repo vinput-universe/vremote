@@ -1,4 +1,4 @@
-//! Declarative `profile.toml` v3 schema, runtime `InstanceId`, user overrides,
+//! Declarative `profile.toml` schema, runtime `InstanceId`, user overrides,
 //! and deterministic hardware profile matching.
 
 use std::collections::HashSet;
@@ -6,13 +6,14 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ConfigSchemaVersion;
 use crate::CoreError;
-use crate::PROFILE_SCHEMA_VERSION;
 
-/// Top-level hardware profile (`profile.toml` v3).
+/// Top-level hardware profile (`profile.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
-    pub schema_version: u32,
+    pub schema_version: ConfigSchemaVersion,
     pub meta: ProfileMeta,
     #[serde(rename = "match")]
     pub match_rule: MatchRule,
@@ -22,6 +23,7 @@ pub struct Profile {
 
 /// Stable machine metadata for a hardware profile (no hardcoded localized text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileMeta {
     pub id: String,
     pub vendor: String,
@@ -30,6 +32,7 @@ pub struct ProfileMeta {
 
 /// Hardware fingerprint matching rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchRule {
     pub bus: BusType,
     pub bustype: String,
@@ -69,6 +72,7 @@ impl fmt::Display for BusType {
 
 /// Orthogonal three-stage audio pipeline (`transport` × `deframer` × `codec`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioConfig {
     pub transport: TransportConfig,
     #[serde(default)]
@@ -76,14 +80,14 @@ pub struct AudioConfig {
     #[serde(default)]
     pub codec: CodecConfig,
     #[serde(default)]
-    pub mic_trigger: MicTriggerMode,
+    pub interaction_model: InteractionModelConfig,
     #[serde(default)]
     pub default_gain_db: f32,
 }
 
 /// Stage 1: How raw audio bytes are transported from the remote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TransportConfig {
     Atvv {
         tx_uuid: String,
@@ -104,7 +108,7 @@ pub enum TransportConfig {
 
 /// Stage 2: How transport packets are stripped/reframed into codec frames.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeframerConfig {
     #[serde(rename = "atvv_6b")]
     Atvv6b,
@@ -119,7 +123,7 @@ pub enum DeframerConfig {
 
 /// Stage 3: How codec frames are decoded into linear PCM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CodecConfig {
     ImaAdpcm {
         #[serde(default = "default_sample_rate")]
@@ -148,17 +152,24 @@ const fn default_sample_rate() -> u32 {
     16_000
 }
 
-/// How the remote's voice button starts/stops capture.
+/// Desired voice interaction model configured in a profile or instance override.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MicTriggerMode {
+pub enum InteractionModelConfig {
+    /// Automatically negotiate from protocol handshake (e.g. ATVV `CAPS_RESP`).
     #[default]
-    PushToTalk,
-    Toggle,
+    Auto,
+    /// Host-controlled capture initiated after `START_SEARCH` (supports tap toggle).
+    OnRequest,
+    /// Remote starts stream on button press; stays open until host `MIC_CLOSE` or timeout.
+    PressToTalk,
+    /// Remote starts stream on press and stops on release in firmware.
+    HoldToTalk,
 }
 
 /// Input grab, gesture timing, physical button map, and default bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputConfig {
     #[serde(default = "default_true")]
     pub grab: bool,
@@ -192,6 +203,7 @@ const fn default_chord_window_ms() -> u64 {
 
 /// Mapping from an `evdev` key name to a semantic button ID (matches `btn-<id>` in SVG).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ButtonSpec {
     pub id: String,
     pub evdev: String,
@@ -199,6 +211,7 @@ pub struct ButtonSpec {
 
 /// Gesture-to-action binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Binding {
     /// Single button ID (`"voice"`) or chord (`"home+right"`).
     pub on: String,
@@ -219,7 +232,7 @@ pub enum GestureKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MicActionOp {
-    PushToTalk,
+    HoldToTalk,
     ToggleCapture,
     ToggleMute,
     ToggleVinputSync,
@@ -227,7 +240,7 @@ pub enum MicActionOp {
 
 /// Action executed when a binding triggers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Mic { op: MicActionOp },
     Key { keys: Vec<String> },
@@ -279,14 +292,18 @@ impl fmt::Display for InstanceId {
 
 /// Per-instance local user override (`~/.config/vremote/instances/<id>.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstanceOverride {
+    /// Record the writer's schema without gating local settings on its version.
+    #[serde(default, deserialize_with = "ConfigSchemaVersion::for_instance")]
+    pub schema_version: ConfigSchemaVersion,
     /// Manual profile override when hardware descriptors are identical across shells.
     #[serde(default)]
     pub profile_override: Option<String>,
     #[serde(default)]
     pub gain_db: Option<f32>,
     #[serde(default)]
-    pub mic_trigger: Option<MicTriggerMode>,
+    pub interaction_model: Option<InteractionModelConfig>,
     #[serde(default)]
     pub bindings: Option<Vec<Binding>>,
 }
@@ -305,7 +322,7 @@ pub struct DeviceFingerprint {
 }
 
 impl Profile {
-    /// Parse and validate a `profile.toml` v3 document.
+    /// Parse and validate a `profile.toml` document.
     ///
     /// # Errors
     /// Returns [`CoreError`] if TOML parsing fails, `schema_version` mismatches,
@@ -319,15 +336,8 @@ impl Profile {
     /// Validate structural invariants of the profile.
     ///
     /// # Errors
-    /// Returns [`CoreError`] when schema version or button references are invalid.
+    /// Returns [`CoreError`] when button IDs or references are invalid.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.schema_version != PROFILE_SCHEMA_VERSION {
-            return Err(CoreError::UnsupportedSchemaVersion {
-                found: self.schema_version,
-                expected: PROFILE_SCHEMA_VERSION,
-            });
-        }
-
         let mut seen_ids = HashSet::new();
         for btn in &self.input.buttons {
             if btn.id.is_empty() || btn.id.contains('+') {
@@ -474,7 +484,7 @@ mod tests {
     use super::*;
 
     const XIAOMI_RC001_TOML: &str = r#"
-schema_version = 3
+schema_version = "0.2.0"
 
 [meta]
 id = "remote.xiaomi.rc001_ms"
@@ -492,9 +502,8 @@ service_uuid = "ab5e0001-5a21-4f05-bc7d-af01f617b664"
 
 [audio]
 transport = { kind = "atvv", tx_uuid = "ab5e0002-5a21-4f05-bc7d-af01f617b664", rx_uuid = "ab5e0003-5a21-4f05-bc7d-af01f617b664", ctl_uuid = "ab5e0004-5a21-4f05-bc7d-af01f617b664" }
-deframer = { kind = "atvv_6b" }
 codec = { kind = "ima_adpcm", preferred_sample_rate = 16000 }
-mic_trigger = "push_to_talk"
+interaction_model = "hold_to_talk"
 default_gain_db = 3.0
 
 [input]
@@ -515,7 +524,7 @@ evdev = "KEY_RIGHT"
 [[input.bindings]]
 on = "voice"
 gesture = "hold"
-action = { type = "mic", op = "push_to_talk" }
+action = { type = "mic", op = "hold_to_talk" }
 
 [[input.bindings]]
 on = "home+right"
@@ -524,7 +533,7 @@ action = { type = "key", keys = ["KEY_LEFTALT", "KEY_TAB"] }
 "#;
 
     const XIAOMI_RC003_TOML: &str = r#"
-schema_version = 3
+schema_version = "0.2.0"
 
 [meta]
 id = "remote.xiaomi.rc003_ms"
@@ -549,7 +558,7 @@ grab = true
 "#;
 
     const GENERIC_ATVV_TOML: &str = r#"
-schema_version = 3
+schema_version = "0.2.0"
 
 [meta]
 id = "remote.generic.atvv"
@@ -605,6 +614,21 @@ grab = true
             Some("remote.xiaomi.rc003_ms"),
         );
         Ok(())
+    }
+
+    #[test]
+    fn requires_exact_profile_schema_and_known_fields() {
+        for replacement in [
+            "",
+            "schema_version = 3",
+            "schema_version = '0.2.1'",
+            "schema_version = '>= 0.2.0'",
+        ] {
+            let text = GENERIC_ATVV_TOML.replace("schema_version = \"0.2.0\"", replacement);
+            assert!(Profile::from_toml_str(&text).is_err());
+        }
+        let unknown = GENERIC_ATVV_TOML.replace("[audio]", "[audio]\nunknown_option = true");
+        assert!(Profile::from_toml_str(&unknown).is_err());
     }
 
     #[test]

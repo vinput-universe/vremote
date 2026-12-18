@@ -32,7 +32,8 @@ pub enum GuiBackendEvent {
         rms_db: f64,
     },
     VinputSyncChanged(bool),
-    RegistrySynced,
+    RegistrySynced(Result<(), String>),
+    BindingError(String),
 }
 
 /// Commands sent from GPUI user interactions to `org.vremote.Daemon`.
@@ -130,14 +131,7 @@ async fn run_dbus_loop(
                 instances.iter().map(|i| i.instance_id.clone()).collect();
             let _ = events_tx.send(GuiBackendEvent::Snapshot { status, instances });
             for instance_id in instance_ids {
-                if let Ok(json) = proxy.get_instance_bindings(&instance_id).await
-                    && let Ok(bindings) = serde_json::from_str::<Vec<Binding>>(&json)
-                {
-                    let _ = events_tx.send(GuiBackendEvent::BindingOverrides {
-                        instance_id,
-                        bindings,
-                    });
-                }
+                refresh_bindings(&proxy, &events_tx, instance_id).await;
             }
             pump_connected_session(&proxy, &events_tx, &mut cmd_rx).await;
             // The view starts offline. Only report losing an established session.
@@ -145,7 +139,11 @@ async fn run_dbus_loop(
         }
 
         tokio::select! {
-            cmd = cmd_rx.recv() => { if cmd.is_none() {return;} }
+            cmd = cmd_rx.recv() => match cmd {
+                None => return,
+                Some(GuiCommand::SyncRegistry) => sync_registry(events_tx.clone()),
+                Some(_) => {}
+            },
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
@@ -237,13 +235,23 @@ async fn execute_gui_command(
                 GestureKind::Hold => "hold",
             };
             if let Ok(action_json) = serde_json::to_string(&action) {
-                let _ = proxy
+                if proxy
                     .set_instance_binding(&instance_id, &target, gesture_str, &action_json)
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    refresh_bindings(proxy, events_tx, instance_id).await;
+                } else {
+                    let _ = events_tx.send(GuiBackendEvent::BindingError(instance_id));
+                }
             }
         }
         GuiCommand::ResetBindings { instance_id } => {
-            let _ = proxy.reset_instance_bindings(&instance_id).await;
+            if proxy.reset_instance_bindings(&instance_id).await.is_ok() {
+                refresh_bindings(proxy, events_tx, instance_id).await;
+            } else {
+                let _ = events_tx.send(GuiBackendEvent::BindingError(instance_id));
+            }
         }
         GuiCommand::SetProfile {
             instance_id,
@@ -251,17 +259,53 @@ async fn execute_gui_command(
         } => {
             let _ = proxy.set_instance_profile(&instance_id, &profile_id).await;
         }
-        GuiCommand::SyncRegistry => {
-            let cli_bin = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("vremote")))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| std::path::PathBuf::from("vremote"));
-            let _ = tokio::process::Command::new(cli_bin)
-                .args(["profile", "sync"])
-                .status()
-                .await;
-            let _ = events_tx.send(GuiBackendEvent::RegistrySynced);
-        }
+        GuiCommand::SyncRegistry => sync_registry(events_tx.clone()),
     }
+}
+
+async fn refresh_bindings(
+    proxy: &VremoteDaemonProxy<'_>,
+    events: &mpsc::UnboundedSender<GuiBackendEvent>,
+    instance_id: String,
+) {
+    let result = proxy.get_instance_bindings(&instance_id).await;
+    let event = match result
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+    {
+        Some(bindings) => GuiBackendEvent::BindingOverrides {
+            instance_id,
+            bindings,
+        },
+        None => GuiBackendEvent::BindingError(instance_id),
+    };
+    let _ = events.send(event);
+}
+
+// The library remains usable even when a previous daemon speaks a different D-Bus contract.
+fn sync_registry(events: mpsc::UnboundedSender<GuiBackendEvent>) {
+    tokio::spawn(async move {
+        let cli_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vremote")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| std::path::PathBuf::from("vremote"));
+        let result = tokio::process::Command::new(cli_bin)
+            .args(["profile", "sync"])
+            .output()
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(String::from_utf8_lossy(&output.stderr)
+                        .trim()
+                        .chars()
+                        .take(240)
+                        .collect())
+                }
+            });
+        let _ = events.send(GuiBackendEvent::RegistrySynced(result));
+    });
 }

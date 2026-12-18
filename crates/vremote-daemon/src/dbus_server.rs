@@ -37,19 +37,23 @@ impl VremoteDbusService {
         self.state.set_learn_mode(instance_id, enabled);
     }
 
-    fn set_mic_active(&self, instance_id: &str, active: bool) -> fdo::Result<()> {
+    async fn set_mic_active(&self, instance_id: &str, active: bool) -> fdo::Result<()> {
         info!(instance_id, active, "D-Bus SetMicActive");
-        let exists = self
-            .state
-            .list_instances()
-            .iter()
-            .any(|i| i.instance_id == instance_id);
-        if !exists {
-            return Err(fdo::Error::Failed(format!(
+        self.state
+            .request_mic_active(instance_id, active)
+            .await
+            .map_err(fdo::Error::Failed)
+    }
+
+    fn set_mic_muted(&self, instance_id: &str, muted: bool) -> fdo::Result<()> {
+        info!(instance_id, muted, "D-Bus SetMicMuted");
+        if self.state.set_mic_muted(instance_id, muted) {
+            Ok(())
+        } else {
+            Err(fdo::Error::Failed(format!(
                 "instance not found: {instance_id}"
-            )));
+            )))
         }
-        Ok(())
     }
 
     fn set_instance_profile(&self, instance_id: &str, profile_id: &str) -> fdo::Result<()> {
@@ -120,7 +124,10 @@ impl VremoteDbusService {
     }
 
     fn get_instance_bindings(&self, instance_id: &str) -> fdo::Result<String> {
-        let bindings = self.state.get_binding_overrides(instance_id);
+        let bindings = self
+            .state
+            .get_binding_overrides(instance_id)
+            .map_err(fdo::Error::Failed)?;
         serde_json::to_string(&bindings)
             .map_err(|e| fdo::Error::Failed(format!("serialize bindings: {e}")))
     }

@@ -508,27 +508,19 @@ async fn dispatch_gestures(
         if let Some(action) =
             daemon_state.resolve_action(instance_id, &evt.target, evt.kind, bindings)
         {
-            execute_action(&action, daemon_state, uinput).await;
+            execute_action(instance_id, &action, daemon_state, uinput).await;
         }
     }
 }
 
 async fn execute_action(
+    instance_id: &InstanceId,
     action: &Action,
     daemon_state: &Arc<DaemonState>,
     uinput: Option<&Arc<Mutex<VirtualDevice>>>,
 ) {
     match action {
-        Action::Mic { op } => match op {
-            MicActionOp::ToggleVinputSync => {
-                let next = !daemon_state.vinput_sync();
-                daemon_state.set_vinput_sync(next);
-                info!(enabled = next, "Toggled vinput_sync via remote button");
-            }
-            other => {
-                info!(op = ?other, "Mic gesture action triggered");
-            }
-        },
+        Action::Mic { op } => execute_mic_action(instance_id, *op, daemon_state).await,
         Action::Key { keys } => {
             emit_virtual_keys(keys, uinput).await;
         }
@@ -540,6 +532,40 @@ async fn execute_action(
             }
         }
         Action::None => {}
+    }
+}
+
+async fn execute_mic_action(
+    instance_id: &InstanceId,
+    op: MicActionOp,
+    daemon_state: &Arc<DaemonState>,
+) {
+    match op {
+        MicActionOp::ToggleVinputSync => {
+            let next = !daemon_state.vinput_sync();
+            daemon_state.set_vinput_sync(next);
+            info!(enabled = next, "Toggled vinput_sync via remote button");
+        }
+        MicActionOp::ToggleCapture => {
+            match daemon_state.request_toggle_capture(instance_id).await {
+                Ok(active) => {
+                    info!(instance = %instance_id, active, "Toggled mic capture via remote button");
+                }
+                Err(err) => {
+                    warn!(instance = %instance_id, "ToggleCapture rejected: {err}");
+                }
+            }
+        }
+        MicActionOp::ToggleMute => {
+            if let Some(muted) = daemon_state.toggle_mic_muted(instance_id) {
+                info!(instance = %instance_id, muted, "Toggled host-side mic mute via remote button");
+            } else {
+                warn!(instance = %instance_id, "ToggleMute ignored: instance not registered");
+            }
+        }
+        MicActionOp::HoldToTalk => {
+            debug!(instance = %instance_id, "HoldToTalk gesture observed (audio driven by transport)");
+        }
     }
 }
 

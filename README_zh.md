@@ -33,7 +33,7 @@
 
 | Crate / 二进制 | 职责 |
 |---|---|
-| `vremote-core` | Schema v3 Profile 解析、设备指纹匹配、IMA-ADPCM 解码、手势状态机、udev 规则生成、多语言 |
+| `vremote-core` | 带版本校验的 Profile 解析、设备指纹匹配、IMA-ADPCM 解码、手势状态机、udev 规则生成、多语言 |
 | `vremote-dbus` | Session D-Bus 契约定义（`org.vremote.Daemon` / `/org/vremote/Daemon`） |
 | `vremote-daemon` | 后台常驻服务：BlueZ ATVV、PipeWire 虚拟麦、`evdev`/`uinput`、D-Bus 服务、本地覆盖持久化 |
 | `vremote`（`vremote-cli`） | 命令行工具：状态查询、设备控制、同步上游设备库、生成/安装 udev 规则 |
@@ -118,6 +118,8 @@ sudo vremote udev install                      # 写入 /etc/udev/rules.d/99-vre
 
 - `profile.toml` — 硬件匹配规则（`vid`/`pid`/`version`/`model_number`/`service_uuid`）、音频传输/编解码参数、按键 evdev 映射与默认绑定
 - `layout.svg` — 纯矢量外观图（不含 `<script>`、`<foreignObject>`、`<text>`），按 `id="btn-<button_id>"` 标注可交互按键
+
+索引条目和设备 Profile 要求 `schema_version = "0.2.0"`。该版本对应首次采用此格式的软件版本，单纯修复软件问题时保持不变。本地实例文件在保存时记录当前协议版本，读取时允许版本缺失或不同。同步只更新设备库缓存，重启 daemon 后新 Profile 生效。
 
 欢迎直接向 `vinput-registry` 提交新遥控器 PR！
 

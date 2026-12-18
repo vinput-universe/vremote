@@ -1,49 +1,39 @@
 //! BlueZ BLE discovery, Device Information Service (`0x2a24`) fingerprinting,
-//! and Google Android TV Voice (ATVV v0.4/v1.0) audio streaming over GATT.
+//! and thin GATT transport driver feeding `VoiceSession` (`VoiceProtocol`).
 
 use std::collections::HashSet;
-use std::io::{PipeWriter, Write};
-use std::os::fd::OwnedFd as StdOwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bluer::gatt::remote::Characteristic;
 use bluer::{Adapter, AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session, Uuid};
 use futures::{StreamExt, pin_mut};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
-use vremote_core::audio::{
-    ImaAdpcmDecoder, apply_gain_db, deframe_atvv_6b, rms_db, upsample_8k_to_16k,
-};
 use vremote_core::profile::{
-    BusType, CodecConfig, DeviceFingerprint, InstanceId, MicTriggerMode, Profile, TransportConfig,
-    select_best_profile,
+    BusType, DeviceFingerprint, InstanceId, Profile, TransportConfig, select_best_profile,
 };
+use vremote_core::protocol::{InteractionModel, ProtocolCommand, create_voice_protocol};
 use vremote_dbus::RemoteInstanceInfo;
 
 use crate::pipewire_mic::VirtualMicWriter;
-use crate::state::{DaemonState, mic_trigger_str};
+use crate::state::DaemonState;
+use crate::voice_session::VoiceSession;
 
 const DIS_SERVICE_UUID: Uuid = Uuid::from_u128(0x0000_180a_0000_1000_8000_0080_5f9b_34fb);
 const DIS_MODEL_NUMBER_UUID: Uuid = Uuid::from_u128(0x0000_2a24_0000_1000_8000_0080_5f9b_34fb);
 
-const CMD_GET_CAPS: u8 = 0x0A;
-const CMD_MIC_OPEN: u8 = 0x0C;
-const CMD_MIC_CLOSE: u8 = 0x0D;
-
-const CTL_AUDIO_STOP: u8 = 0x00;
-const CTL_AUDIO_START: u8 = 0x04;
-const CTL_START_SEARCH: u8 = 0x08;
-const CTL_GET_CAPS_RESP: u8 = 0x0B;
-const CTL_MIC_OPEN_ERROR: u8 = 0x0C;
-
-const CODEC_ADPCM_8K: u16 = 0x0001;
-const CODEC_ADPCM_16K: u16 = 0x0002;
-
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(2);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 
-/// Monitor BlueZ adapters and spawn per-device ATVV workers as remotes connect.
+struct AtvvCharUuids<'a> {
+    tx: &'a str,
+    rx: &'a str,
+    ctl: &'a str,
+}
+
+/// Monitor BlueZ adapters and spawn per-device BLE voice workers as remotes connect.
 pub async fn run_ble_manager(
     profiles: Arc<Vec<Profile>>,
     mic: Arc<VirtualMicWriter>,
@@ -206,18 +196,22 @@ async fn watch_device_lifecycle(
                 "Matched BLE ATVV remote"
             );
             daemon_state.upsert_instance(info);
-            let result = run_atvv_session(
+            let uuids = AtvvCharUuids {
+                tx: tx_uuid,
+                rx: rx_uuid,
+                ctl: ctl_uuid,
+            };
+            let result = run_atvv_transport(
                 &device,
                 &instance_id,
                 &profile,
-                tx_uuid,
-                rx_uuid,
-                ctl_uuid,
+                uuids,
                 &mic,
                 &daemon_state,
                 &mut shutdown_rx,
             )
             .await;
+            daemon_state.unregister_mic_controller(&instance_id);
             mic.release(&instance_id);
             daemon_state.update_instance(&instance_id, |i| {
                 i.connected = false;
@@ -232,7 +226,7 @@ async fn watch_device_lifecycle(
         if wait_for_reconnect(&device, &mut shutdown_rx, &mut reconnect_delay).await {
             break;
         }
-        debug!(%addr, "BLE device state changed; re-checking ATVV services");
+        debug!(%addr, "BLE device state changed; re-checking voice services");
     }
 }
 
@@ -320,6 +314,7 @@ async fn match_ble_device(
     let matched = select_best_profile(profiles, &fp)?;
     let uniq = device.address().to_string();
     let instance_id = InstanceId::new(BusType::Bluetooth, &vid, &pid, &uniq);
+    let seeded_model = InteractionModel::from_config(matched.audio.interaction_model);
     let info = RemoteInstanceInfo {
         instance_id: instance_id.as_str().to_owned(),
         profile_id: matched.meta.id.clone(),
@@ -332,9 +327,15 @@ async fn match_ble_device(
         connected: true,
         evdev_grabbed: false,
         active_audio: false,
+        muted: false,
         battery,
         gain_db: f64::from(matched.audio.default_gain_db),
-        mic_trigger: mic_trigger_str(matched.audio.mic_trigger).into(),
+        protocol_version: String::new(),
+        interaction_model: seeded_model
+            .map_or("unknown", InteractionModel::as_str)
+            .into(),
+        supports_toggle_capture: seeded_model
+            .is_some_and(InteractionModel::supports_toggle_capture),
     };
     Some((instance_id, matched.clone(), info))
 }
@@ -363,36 +364,18 @@ async fn read_dis_model_number(device: &Device) -> Option<String> {
     None
 }
 
-struct AtvvSessionState {
-    protocol_major: u8,
-    sample_rate: u32,
-    bytes_per_frame: usize,
-    mic_active: bool,
-    decoder: ImaAdpcmDecoder,
-    rx_accum: Vec<u8>,
-    frame_buf: Vec<u8>,
-    pcm_buf: Vec<i16>,
-    upsample_buf: Vec<i16>,
-    pcm_bytes: Vec<u8>,
-    vinput_pipe: Option<PipeWriter>,
-    frame_count: u64,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_atvv_session(
+async fn run_atvv_transport(
     device: &Device,
     instance_id: &InstanceId,
     profile: &Profile,
-    tx_uuid_str: &str,
-    rx_uuid_str: &str,
-    ctl_uuid_str: &str,
+    uuids: AtvvCharUuids<'_>,
     mic: &Arc<VirtualMicWriter>,
     daemon_state: &Arc<DaemonState>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let tx_uuid = Uuid::parse_str(tx_uuid_str).map_err(|e| format!("invalid tx_uuid: {e}"))?;
-    let rx_uuid = Uuid::parse_str(rx_uuid_str).map_err(|e| format!("invalid rx_uuid: {e}"))?;
-    let ctl_uuid = Uuid::parse_str(ctl_uuid_str).map_err(|e| format!("invalid ctl_uuid: {e}"))?;
+    let tx_uuid = Uuid::parse_str(uuids.tx).map_err(|e| format!("invalid tx_uuid: {e}"))?;
+    let rx_uuid = Uuid::parse_str(uuids.rx).map_err(|e| format!("invalid rx_uuid: {e}"))?;
+    let ctl_uuid = Uuid::parse_str(uuids.ctl).map_err(|e| format!("invalid ctl_uuid: {e}"))?;
 
     let (tx_ch, rx_ch, ctl_ch) = find_atvv_chars(device, tx_uuid, rx_uuid, ctl_uuid).await?;
 
@@ -408,34 +391,22 @@ async fn run_atvv_session(
     pin_mut!(rx_stream);
     pin_mut!(ctl_stream);
 
-    // ATVV GET_CAPS handshake (request v1.0 + 8kHz/16kHz ADPCM)
-    let _ = tx_ch.write(&[CMD_GET_CAPS, 0x01, 0x00, 0x00, 0x03]).await;
+    let interaction_override =
+        daemon_state.effective_interaction_model(instance_id, profile.audio.interaction_model);
+    let protocol = create_voice_protocol(&profile.audio, Some(interaction_override))
+        .map_err(|e| format!("create voice protocol: {e}"))?;
 
-    let preferred_rate = match profile.audio.codec {
-        CodecConfig::ImaAdpcm {
-            preferred_sample_rate,
-        } => preferred_sample_rate,
-        _ => 16_000,
-    };
+    let mut session = VoiceSession::new(instance_id, profile, mic, daemon_state, protocol);
+    let init_cmds = session.initial_commands();
+    send_commands(&tx_ch, instance_id, init_cmds).await;
 
-    let mut state = AtvvSessionState {
-        protocol_major: 0,
-        sample_rate: preferred_rate,
-        bytes_per_frame: 134,
-        mic_active: false,
-        decoder: ImaAdpcmDecoder::new(),
-        rx_accum: Vec::with_capacity(256),
-        frame_buf: Vec::with_capacity(256),
-        pcm_buf: Vec::with_capacity(512),
-        upsample_buf: Vec::with_capacity(512),
-        pcm_bytes: Vec::with_capacity(1024),
-        vinput_pipe: None,
-        frame_count: 0,
-    };
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+    daemon_state.register_mic_controller(instance_id, cmd_tx);
 
     info!(instance = %instance_id, "ATVV notifications armed; press Voice button to speak");
 
     loop {
+        let keepalive = wait_keepalive(session.keepalive_deadline());
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -446,18 +417,53 @@ async fn run_atvv_session(
                 let Some(pkt) = ctl_pkt else {
                     break;
                 };
-                handle_ctl_packet(&pkt, &tx_ch, instance_id, profile, mic, daemon_state, &mut state).await;
+                let cmds = session.on_control_packet(&pkt);
+                send_commands(&tx_ch, instance_id, cmds).await;
             }
             rx_pkt = rx_stream.next() => {
                 let Some(pkt) = rx_pkt else {
                     break;
                 };
-                handle_rx_packet(&pkt, instance_id, profile, mic, daemon_state, &mut state);
+                let cmds = session.on_audio_packet(&pkt);
+                send_commands(&tx_ch, instance_id, cmds).await;
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                let cmds = session.on_host_command(cmd);
+                send_commands(&tx_ch, instance_id, cmds).await;
+            }
+            () = keepalive => {
+                if let Some(cmd) = session.on_keepalive_tick() {
+                    debug!(instance = %instance_id, "Sending ATVV keepalive");
+                    send_commands(&tx_ch, instance_id, vec![cmd]).await;
+                }
             }
         }
     }
 
     Ok(())
+}
+
+async fn send_commands(
+    tx_ch: &Characteristic,
+    instance_id: &InstanceId,
+    commands: Vec<ProtocolCommand>,
+) {
+    for cmd in commands {
+        let ProtocolCommand::SendControl(bytes) = cmd;
+        if let Err(err) = tx_ch.write(&bytes).await {
+            warn!(instance = %instance_id, raw = ?bytes, "ATVV TX write failed: {err}");
+        }
+    }
+}
+
+async fn wait_keepalive(deadline: Option<Instant>) {
+    match deadline {
+        Some(target) => tokio::time::sleep_until(target).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn find_atvv_chars(
@@ -499,294 +505,8 @@ async fn find_atvv_chars(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_ctl_packet(
-    pkt: &[u8],
-    tx_ch: &Characteristic,
-    instance_id: &InstanceId,
-    profile: &Profile,
-    mic: &Arc<VirtualMicWriter>,
-    daemon_state: &Arc<DaemonState>,
-    state: &mut AtvvSessionState,
-) {
-    let Some(&cmd) = pkt.first() else {
-        return;
-    };
-
-    match cmd {
-        CTL_GET_CAPS_RESP => handle_caps_resp(pkt, instance_id, state),
-        CTL_START_SEARCH => {
-            handle_start_search(tx_ch, instance_id, profile, mic, daemon_state, state).await;
-        }
-        CTL_AUDIO_START => {
-            if mic.acquire(instance_id) {
-                info!(instance = %instance_id, "ATVV AUDIO_START (mic acquired)");
-                state.mic_active = true;
-                state.rx_accum.clear();
-                state.decoder.reset(0, 0);
-                state.frame_count = 0;
-                state.vinput_pipe = start_vinput_stream(daemon_state.vinput_sync());
-                daemon_state.update_instance(instance_id, |i| i.active_audio = true);
-            } else {
-                warn!(instance = %instance_id, "ATVV AUDIO_START ignored: virtual mic busy");
-            }
-        }
-        CTL_AUDIO_STOP => {
-            info!(instance = %instance_id, frames = state.frame_count, "ATVV AUDIO_STOP");
-            state.mic_active = false;
-            state.rx_accum.clear();
-            // Dropping the pipe writer sends EOF to `org.vinput.Daemon.TranscribeStream`.
-            state.vinput_pipe = None;
-            mic.release(instance_id);
-            daemon_state.update_instance(instance_id, |i| i.active_audio = false);
-            daemon_state.emit_audio_level(instance_id, false, -96.0);
-        }
-        CTL_MIC_OPEN_ERROR => {
-            warn!(instance = %instance_id, raw = ?pkt, "ATVV MIC_OPEN_ERROR");
-            state.mic_active = false;
-            state.vinput_pipe = None;
-            mic.release(instance_id);
-            daemon_state.update_instance(instance_id, |i| i.active_audio = false);
-            daemon_state.emit_audio_level(instance_id, false, -96.0);
-        }
-        other => {
-            debug!(instance = %instance_id, cmd = format!("0x{other:02x}"), raw = ?pkt, "ATVV CTL");
-        }
-    }
-}
-
-fn handle_caps_resp(pkt: &[u8], instance_id: &InstanceId, state: &mut AtvvSessionState) {
-    if pkt.len() < 5 {
-        return;
-    }
-    state.protocol_major = pkt[1];
-    // ATVV v1.0 uses a 1-byte codec mask at pkt[3] (pkt[4] is interaction model);
-    // ATVV v0.4 uses a 2-byte big-endian codec mask at pkt[3..5].
-    let codecs = if state.protocol_major >= 1 {
-        u16::from(pkt[3])
-    } else {
-        u16::from_be_bytes([pkt[3], pkt[4]])
-    };
-    state.sample_rate = if (codecs & CODEC_ADPCM_16K) != 0 {
-        16_000
-    } else if (codecs & CODEC_ADPCM_8K) != 0 {
-        8_000
-    } else {
-        16_000
-    };
-    let bytes_per_frame = if pkt.len() >= 7 {
-        usize::from(u16::from_be_bytes([pkt[5], pkt[6]]))
-    } else {
-        134
-    };
-    if bytes_per_frame > 6 {
-        state.bytes_per_frame = bytes_per_frame;
-    }
-    let bytes_per_char = if pkt.len() >= 9 {
-        usize::from(u16::from_be_bytes([pkt[7], pkt[8]]))
-    } else {
-        0
-    };
-    info!(
-        instance = %instance_id,
-        ver_major = pkt[1],
-        ver_minor = pkt[2],
-        codecs = format!("0x{codecs:04x}"),
-        sample_rate = state.sample_rate,
-        bytes_per_frame = state.bytes_per_frame,
-        bytes_per_char,
-        "ATVV GET_CAPS negotiated"
-    );
-}
-
-async fn handle_start_search(
-    tx_ch: &Characteristic,
-    instance_id: &InstanceId,
-    profile: &Profile,
-    mic: &Arc<VirtualMicWriter>,
-    daemon_state: &Arc<DaemonState>,
-    state: &mut AtvvSessionState,
-) {
-    if state.mic_active && profile.audio.mic_trigger == MicTriggerMode::Toggle {
-        info!(instance = %instance_id, "ATVV toggle stop via START_SEARCH");
-        let close_cmd: &[u8] = if state.protocol_major >= 1 {
-            &[CMD_MIC_CLOSE, 0x00]
-        } else {
-            &[CMD_MIC_CLOSE]
-        };
-        let _ = tx_ch.write(close_cmd).await;
-        state.mic_active = false;
-        mic.release(instance_id);
-        daemon_state.update_instance(instance_id, |i| i.active_audio = false);
-        daemon_state.emit_audio_level(instance_id, false, -96.0);
-        return;
-    }
-
-    if !mic.acquire(instance_id) {
-        warn!(instance = %instance_id, "Virtual mic busy with another remote");
-        return;
-    }
-
-    info!(instance = %instance_id, "ATVV START_SEARCH -> opening mic");
-    let codec_byte: u8 = if state.sample_rate == 16_000 {
-        0x02
-    } else {
-        0x01
-    };
-    let open_cmd: &[u8] = if state.protocol_major >= 1 {
-        &[CMD_MIC_OPEN, 0x00]
-    } else {
-        &[CMD_MIC_OPEN, 0x00, codec_byte]
-    };
-    if let Err(err) = tx_ch.write(open_cmd).await {
-        warn!(instance = %instance_id, "ATVV MIC_OPEN write failed: {err}");
-        mic.release(instance_id);
-    } else {
-        state.mic_active = true;
-        state.frame_count = 0;
-        daemon_state.update_instance(instance_id, |i| i.active_audio = true);
-    }
-}
-
-fn handle_rx_packet(
-    pkt: &[u8],
-    instance_id: &InstanceId,
-    profile: &Profile,
-    mic: &Arc<VirtualMicWriter>,
-    daemon_state: &Arc<DaemonState>,
-    state: &mut AtvvSessionState,
-) {
-    if state.frame_count == 0 && state.rx_accum.is_empty() {
-        debug!(
-            instance = %instance_id,
-            pkt_len = pkt.len(),
-            expected_frame = state.bytes_per_frame,
-            "First ATVV RX notification"
-        );
-    }
-
-    state.rx_accum.extend_from_slice(pkt);
-    let frame_len = state.bytes_per_frame;
-    let mut consumed = 0;
-
-    while state.rx_accum.len() - consumed >= frame_len {
-        let mut frame = std::mem::take(&mut state.frame_buf);
-        frame.clear();
-        frame.extend_from_slice(&state.rx_accum[consumed..consumed + frame_len]);
-        consumed += frame_len;
-        decode_and_push_frame(&frame, instance_id, profile, mic, daemon_state, state);
-        state.frame_buf = frame;
-    }
-    if consumed == state.rx_accum.len() {
-        state.rx_accum.clear();
-    } else if consumed > 0 {
-        state.rx_accum.drain(..consumed);
-    }
-}
-
-fn decode_and_push_frame(
-    frame_bytes: &[u8],
-    instance_id: &InstanceId,
-    profile: &Profile,
-    mic: &Arc<VirtualMicWriter>,
-    daemon_state: &Arc<DaemonState>,
-    state: &mut AtvvSessionState,
-) {
-    state.pcm_buf.clear();
-    let seq = if state.protocol_major >= 1 {
-        // ATVV v1.0 streams headerless IMA-ADPCM frames with continuous decoder state.
-        state
-            .decoder
-            .decode_raw_bytes(frame_bytes, &mut state.pcm_buf);
-        u16::try_from(state.frame_count & 0xffff).unwrap_or(0)
-    } else {
-        let Ok(frame) = deframe_atvv_6b(frame_bytes) else {
-            debug!(instance = %instance_id, len = frame_bytes.len(), "Ignoring malformed ATVV v0.4 frame");
-            return;
-        };
-        state.decoder.decode_atvv_frame(&frame, &mut state.pcm_buf);
-        frame.sequence
-    };
-
-    let out_samples: &mut [i16] = if state.sample_rate == 8_000 {
-        state.upsample_buf.clear();
-        upsample_8k_to_16k(&state.pcm_buf, &mut state.upsample_buf);
-        &mut state.upsample_buf
-    } else {
-        &mut state.pcm_buf
-    };
-
-    let gain_db = daemon_state.effective_gain_db(instance_id, profile.audio.default_gain_db);
-    apply_gain_db(out_samples, gain_db);
-    let pushed = mic.push_samples(instance_id, out_samples);
-    if let Some(writer) = state.vinput_pipe.as_mut() {
-        state.pcm_bytes.clear();
-        state.pcm_bytes.reserve(out_samples.len() * 2);
-        for &s in out_samples.iter() {
-            state.pcm_bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        if let Err(err) = writer.write_all(&state.pcm_bytes) {
-            warn!(instance = %instance_id, "vinput_sync PCM pipe closed: {err}");
-            state.vinput_pipe = None;
-        }
-    }
-    state.frame_count += 1;
-
-    // The meter is a visual indicator; ~15 Hz is smooth while avoiding a full
-    // D-Bus delivery and GUI repaint for every other decoded frame.
-    let emit_level = state.frame_count % 4 == 1;
-    let level_db = emit_level.then(|| rms_db(out_samples));
-    if let Some(level_db) = level_db {
-        daemon_state.emit_audio_level(instance_id, true, level_db);
-        if state.frame_count == 1 {
-            info!(
-                instance = %instance_id,
-                seq,
-                pushed,
-                rms_db = %format_args!("{level_db:.1}"),
-                "ATVV first audio frame decoded"
-            );
-        }
-    }
-}
-
 fn next_reconnect_delay(current: Duration) -> Duration {
     current.saturating_mul(2).min(RECONNECT_MAX_DELAY)
-}
-
-fn start_vinput_stream(enabled: bool) -> Option<PipeWriter> {
-    if !enabled {
-        return None;
-    }
-    let (reader, writer) = match std::io::pipe() {
-        Ok(pair) => pair,
-        Err(err) => {
-            warn!("vinput_sync: failed to create PCM pipe: {err}");
-            return None;
-        }
-    };
-    let read_fd = zbus::zvariant::OwnedFd::from(StdOwnedFd::from(reader));
-    tokio::spawn(async move {
-        let Ok(conn) = zbus::Connection::session().await else {
-            warn!("vinput_sync: session D-Bus unavailable");
-            return;
-        };
-        // `org.vinput.Daemon.TranscribeStream(fd: h, scene_id: s, ime: b) -> s`
-        // consumes raw 16 kHz mono S16_LE PCM directly from `fd` and commits via IME on EOF.
-        if let Err(err) = conn
-            .call_method(
-                Some("org.vinput.Daemon"),
-                "/org/vinput/Daemon",
-                Some("org.vinput.Daemon"),
-                "TranscribeStream",
-                &(read_fd, "", true),
-            )
-            .await
-        {
-            warn!("vinput_sync TranscribeStream failed: {err}");
-        }
-    });
-    Some(writer)
 }
 
 #[cfg(test)]

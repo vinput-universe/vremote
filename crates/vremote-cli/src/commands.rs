@@ -1,7 +1,10 @@
 //! Command execution handlers for `vremote`.
 
+use std::io::{self, Write};
+
 use futures::StreamExt;
 use serde::Serialize;
+use vremote_core::CONFIG_SCHEMA_VERSION;
 use vremote_core::udev::generate_udev_rules;
 use vremote_dbus::{RemoteInstanceInfo, VremoteDaemonProxy};
 use zbus::Connection;
@@ -152,7 +155,19 @@ async fn run_device_info(
     println!("Active mic:  {}", inst.active_audio);
     println!("Battery:     {}", format_battery(inst.battery));
     println!("Gain:        {:.1} dB", inst.gain_db);
-    println!("Mic trigger: {}", inst.mic_trigger);
+    if !inst.protocol_version.is_empty() {
+        println!("Protocol:    ATVV v{}", inst.protocol_version);
+    }
+    println!(
+        "Interaction: {} (toggle: {})",
+        inst.interaction_model,
+        if inst.supports_toggle_capture {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    println!("Muted:       {}", inst.muted);
     Ok(())
 }
 
@@ -272,7 +287,7 @@ async fn run_profile(cmd: ProfileCommand, json: bool) -> Result<(), String> {
 }
 
 fn run_profile_list(json: bool) -> Result<(), String> {
-    let loaded = load_local_profiles();
+    let loaded = load_local_profiles()?;
     let catalog = load_i18n_catalog();
     if json {
         let items: Vec<_> = loaded
@@ -282,6 +297,7 @@ fn run_profile_list(json: bool) -> Result<(), String> {
                     "id": idx.id,
                     "short_id": idx.short_id,
                     "version": idx.version,
+                    "schema_version": idx.schema_version,
                     "title": catalog.remote_title(&idx.id),
                     "description": catalog.remote_description(&idx.id),
                     "buttons": p.input.buttons.len(),
@@ -291,24 +307,26 @@ fn run_profile_list(json: bool) -> Result<(), String> {
         return print_json(&items);
     }
     if loaded.is_empty() {
-        println!("No local profiles cached. Run `vremote profile sync` first.");
-        return Ok(());
+        return write_line(format_args!(
+            "No local profiles cached. Run `vremote profile sync` first."
+        ));
     }
     for (idx, p) in &loaded {
-        println!(
-            "{:<28} ({:<16}) v{}  [{} buttons]  {}",
+        write_line(format_args!(
+            "{:<28} ({:<16}) v{}  schema={}  [{} buttons]  {}",
             idx.id,
             idx.short_id,
             idx.version,
+            CONFIG_SCHEMA_VERSION,
             p.input.buttons.len(),
             catalog.remote_title(&idx.id),
-        );
+        ))?;
     }
     Ok(())
 }
 
 fn run_profile_info(query: &str, json: bool) -> Result<(), String> {
-    let loaded = load_local_profiles();
+    let loaded = load_local_profiles()?;
     let catalog = load_i18n_catalog();
     let (idx, profile) = loaded
         .iter()
@@ -322,24 +340,28 @@ fn run_profile_info(query: &str, json: bool) -> Result<(), String> {
             "profile": profile,
         }));
     }
-    println!("ID:          {} ({})", idx.id, idx.short_id);
-    println!("Title:       {}", catalog.remote_title(&idx.id));
-    println!("Description: {}", catalog.remote_description(&idx.id));
-    println!("Version:     {}", idx.version);
-    println!("Buttons ({}):", profile.input.buttons.len());
+    write_line(format_args!(
+        "ID:          {} ({})\nTitle:       {}\nDescription: {}\nVersion:     {}\nSchema:      {CONFIG_SCHEMA_VERSION}\nButtons ({}):",
+        idx.id,
+        idx.short_id,
+        catalog.remote_title(&idx.id),
+        catalog.remote_description(&idx.id),
+        idx.version,
+        profile.input.buttons.len()
+    ))?;
     for btn in &profile.input.buttons {
-        println!(
+        write_line(format_args!(
             "  - {:<10} {:<16} {}",
             btn.id,
             btn.evdev,
             catalog.button_label(&idx.id, &btn.id)
-        );
+        ))?;
     }
     Ok(())
 }
 
 fn run_udev(cmd: UdevCommand, json: bool) -> Result<(), String> {
-    let profiles: Vec<_> = load_local_profiles().into_iter().map(|(_, p)| p).collect();
+    let profiles: Vec<_> = load_local_profiles()?.into_iter().map(|(_, p)| p).collect();
     let rules = generate_udev_rules(&profiles);
     match cmd {
         UdevCommand::Generate { output } => {
@@ -442,6 +464,13 @@ fn format_battery(battery: i16) -> String {
 fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|e| format!("JSON serialization failed: {e}"))?;
-    println!("{text}");
-    Ok(())
+    write_line(format_args!("{text}"))
+}
+
+fn write_line(args: std::fmt::Arguments<'_>) -> Result<(), String> {
+    match writeln!(io::stdout().lock(), "{args}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("write stdout: {err}")),
+    }
 }

@@ -47,11 +47,16 @@ pub struct RemoteInstanceInfo {
     pub connected: bool,
     pub evdev_grabbed: bool,
     pub active_audio: bool,
+    pub muted: bool,
     /// Battery percentage `0..=100`, or `-1` when unknown.
     pub battery: i16,
     pub gain_db: f64,
-    /// `"push_to_talk"` | `"toggle"`
-    pub mic_trigger: String,
+    /// Negotiated audio protocol version (e.g. `"0.4"`, `"1.0"`, or `""`).
+    pub protocol_version: String,
+    /// Effective voice interaction model: `"on_request"` | `"press_to_talk"` | `"hold_to_talk"` | `"unknown"`.
+    pub interaction_model: String,
+    /// Whether this device supports host-initiated toggle capture (`MIC_OPEN`/`MIC_CLOSE`).
+    pub supports_toggle_capture: bool,
 }
 
 /// Real-time physical button or recognized gesture event.
@@ -90,6 +95,9 @@ pub trait VremoteDaemon {
 
     /// Manually activate or deactivate microphone capture for an instance.
     fn set_mic_active(&self, instance_id: &str, active: bool) -> zbus::Result<()>;
+
+    /// Set or clear host-side microphone mute gating for an instance.
+    fn set_mic_muted(&self, instance_id: &str, muted: bool) -> zbus::Result<()>;
 
     /// Override the profile for an instance (empty string restores auto-match).
     fn set_instance_profile(&self, instance_id: &str, profile_id: &str) -> zbus::Result<()>;
@@ -150,7 +158,7 @@ mod tests {
     fn payloads_roundtrip_json() -> Result<(), serde_json::Error> {
         let status = DaemonStatus {
             status: "idle".into(),
-            version: "0.1.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             pipewire_node: "vremote".into(),
             active_audio_instance: String::new(),
             connected_count: 1,

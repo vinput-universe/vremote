@@ -33,7 +33,7 @@ Most Bluetooth and USB voice remotes (such as Xiaomi Mi Bluetooth Voice Remote 2
 
 | Crate / Binary | Role |
 |---|---|
-| `vremote-core` | Schema v3 profile parser, device fingerprinting, IMA-ADPCM decoder, gesture FSM, udev rule generator, i18n |
+| `vremote-core` | Versioned profile parser, device fingerprinting, IMA-ADPCM decoder, gesture FSM, udev rule generator, i18n |
 | `vremote-dbus` | Typed Session D-Bus contract (`org.vremote.Daemon` / `/org/vremote/Daemon`) |
 | `vremote-daemon` | Background service: BlueZ ATVV, PipeWire virtual mic, `evdev`/`uinput`, D-Bus server, local override persistence |
 | `vremote` (`vremote-cli`) | Command-line tool for daemon status, device control, registry sync, and udev rule generation |
@@ -118,6 +118,8 @@ Device profiles and vector SVGs live in [`vinput-universe/vinput-registry`](http
 
 - `profile.toml` — hardware match rules (`vid`/`pid`/`version`/`model_number`/`service_uuid`), audio transport/codec, button evdev map, and default bindings
 - `layout.svg` — clean vector layout (no `<script>`, `<foreignObject>`, or `<text>`) with `id="btn-<button_id>"` groups
+
+Remote index entries and profiles require `schema_version = "0.2.0"`. This marks the first release using the format. Keep it unchanged for software-only fixes. Local instance files record the current schema on save. A missing or different version does not block loading. Sync replaces the registry cache only. Restart the daemon to use the new profiles.
 
 PRs for new remotes are welcome in `vinput-registry`!
 

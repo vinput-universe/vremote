@@ -5,9 +5,12 @@ use thiserror::Error;
 /// Unified error type returned by `vremote-core` operations.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    /// Unsupported `profile.toml` schema version.
-    #[error("unsupported profile schema version {found} (expected {expected})")]
-    UnsupportedSchemaVersion { found: u32, expected: u32 },
+    /// Unsupported configuration schema version.
+    #[error("unsupported configuration schema version {found} (expected {expected})")]
+    UnsupportedSchemaVersion {
+        found: String,
+        expected: &'static str,
+    },
 
     /// TOML deserialization failure.
     #[error("failed to parse TOML profile: {0}")]
@@ -24,4 +27,12 @@ pub enum CoreError {
     /// Audio frame is malformed or truncated.
     #[error("malformed audio packet: {0}")]
     MalformedAudioPacket(&'static str),
+
+    /// Voice protocol transport is not yet implemented.
+    #[error("unsupported voice protocol transport: {0}")]
+    UnsupportedProtocol(&'static str),
+
+    /// Host-initiated microphone control rejected by the active protocol or interaction model.
+    #[error("voice control rejected: {0}")]
+    VoiceControlRejected(String),
 }

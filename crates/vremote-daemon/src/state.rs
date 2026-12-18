@@ -1,17 +1,30 @@
 //! Thread-safe runtime state shared between BLE, evdev, PipeWire, and D-Bus.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tracing::warn;
 use vremote_core::profile::{
-    Action, Binding, GestureKind, InstanceId, InstanceOverride, MicTriggerMode,
+    Action, Binding, GestureKind, InstanceId, InstanceOverride, InteractionModelConfig,
 };
 use vremote_dbus::{ButtonEventPayload, DaemonStatus, RemoteInstanceInfo};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Host-initiated microphone command routed to an active remote transport session.
+#[derive(Debug)]
+pub enum MicControlCommand {
+    SetActive {
+        active: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ToggleCapture {
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+}
 
 /// Internal daemon events broadcast to the D-Bus signal emitter.
 #[derive(Debug, Clone)]
@@ -34,6 +47,7 @@ pub struct DaemonState {
     pipewire_node: String,
     instances: RwLock<BTreeMap<String, RemoteInstanceInfo>>,
     binding_overrides: RwLock<BTreeMap<String, Vec<Binding>>>,
+    mic_controllers: RwLock<BTreeMap<String, mpsc::Sender<MicControlCommand>>>,
     learn_instance: RwLock<Option<String>>,
     last_status: RwLock<String>,
     vinput_sync: AtomicBool,
@@ -50,6 +64,7 @@ impl DaemonState {
             pipewire_node: pipewire_node.to_owned(),
             instances: RwLock::new(BTreeMap::new()),
             binding_overrides: RwLock::new(BTreeMap::new()),
+            mic_controllers: RwLock::new(BTreeMap::new()),
             learn_instance: RwLock::new(None),
             last_status: RwLock::new("idle".into()),
             vinput_sync: AtomicBool::new(false),
@@ -127,10 +142,13 @@ impl DaemonState {
         if let Ok(mut map) = self.instances.write() {
             if let Some(prev) = map.get(&info.instance_id) {
                 info.evdev_grabbed = info.evdev_grabbed || prev.evdev_grabbed;
+                info.muted = prev.muted;
             }
             map.insert(info.instance_id.clone(), info.clone());
         }
-        self.ensure_override_loaded(&info.instance_id);
+        if let Err(err) = self.ensure_override_loaded(&info.instance_id) {
+            warn!("Instance settings unavailable: {err}");
+        }
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(info));
         self.maybe_emit_status_change();
     }
@@ -175,25 +193,29 @@ impl DaemonState {
                     connected: true,
                     evdev_grabbed: grabbed,
                     active_audio: false,
+                    muted: false,
                     battery: -1,
                     gain_db: 0.0,
-                    mic_trigger: mic_trigger_str(MicTriggerMode::PushToTalk).into(),
+                    protocol_version: String::new(),
+                    interaction_model: "unknown".into(),
+                    supports_toggle_capture: false,
                 });
             entry.evdev_grabbed = grabbed;
             entry.clone()
         };
-        self.ensure_override_loaded(instance_id.as_str());
+        if let Err(err) = self.ensure_override_loaded(instance_id.as_str()) {
+            warn!("Instance settings unavailable: {err}");
+        }
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
     }
 
     /// Return local binding overrides for `instance_id` (loading from disk on first access).
-    pub fn get_binding_overrides(&self, instance_id: &str) -> Vec<Binding> {
-        self.ensure_override_loaded(instance_id);
+    pub fn get_binding_overrides(&self, instance_id: &str) -> Result<Vec<Binding>, String> {
+        self.ensure_override_loaded(instance_id)?;
         self.binding_overrides
             .read()
-            .ok()
-            .and_then(|map| map.get(instance_id).cloned())
-            .unwrap_or_default()
+            .map_err(|_| "override lock poisoned".to_owned())
+            .map(|map| map.get(instance_id).cloned().unwrap_or_default())
     }
 
     /// Resolve effective action for `(target, gesture)`, prioritizing local overrides.
@@ -220,13 +242,8 @@ impl DaemonState {
 
     /// Upsert a single binding override and persist to `~/.config/vremote/instances/<id>.toml`.
     pub fn set_binding_override(&self, instance_id: &str, binding: Binding) -> Result<(), String> {
-        self.ensure_override_loaded(instance_id);
-        let updated_list = {
-            let mut map = self
-                .binding_overrides
-                .write()
-                .map_err(|_| "override lock poisoned".to_owned())?;
-            let list = map.entry(instance_id.to_owned()).or_default();
+        self.update_bindings(instance_id, |bindings| {
+            let list = bindings.get_or_insert_with(Vec::new);
             if let Some(slot) = list
                 .iter_mut()
                 .find(|b| b.on == binding.on && b.gesture == binding.gesture)
@@ -235,36 +252,152 @@ impl DaemonState {
             } else {
                 list.push(binding);
             }
-            list.clone()
-        };
-        save_instance_bindings(instance_id, Some(updated_list))
+        })
     }
 
-    /// Clear all binding overrides for `instance_id` and persist.
     pub fn reset_binding_overrides(&self, instance_id: &str) -> Result<(), String> {
-        if let Ok(mut map) = self.binding_overrides.write() {
-            map.insert(instance_id.to_owned(), Vec::new());
-        }
-        save_instance_bindings(instance_id, None)
+        self.update_bindings(instance_id, |bindings| *bindings = None)
     }
 
-    fn ensure_override_loaded(&self, instance_id: &str) {
-        if instance_id.is_empty() {
-            return;
-        }
-        if self
+    fn update_bindings(
+        &self,
+        instance_id: &str,
+        update: impl FnOnce(&mut Option<Vec<Binding>>),
+    ) -> Result<(), String> {
+        let mut map = self
             .binding_overrides
-            .read()
-            .is_ok_and(|map| map.contains_key(instance_id))
+            .write()
+            .map_err(|_| "override lock poisoned".to_owned())?;
+        let bindings = save_instance_bindings(&instance_override_path(instance_id), update)?;
+        map.insert(instance_id.to_owned(), bindings);
+        Ok(())
+    }
+
+    fn ensure_override_loaded(&self, instance_id: &str) -> Result<(), String> {
+        if instance_id.is_empty()
+            || self
+                .binding_overrides
+                .read()
+                .is_ok_and(|map| map.contains_key(instance_id))
         {
-            return;
+            return Ok(());
         }
-        let loaded = load_instance_override(instance_id)
-            .and_then(|ov| ov.bindings)
+        let loaded = load_instance_override(&instance_override_path(instance_id))?
+            .bindings
             .unwrap_or_default();
-        if let Ok(mut map) = self.binding_overrides.write() {
-            map.entry(instance_id.to_owned()).or_insert(loaded);
+        let mut map = self
+            .binding_overrides
+            .write()
+            .map_err(|_| "override lock poisoned".to_owned())?;
+        map.entry(instance_id.to_owned()).or_insert(loaded);
+        Ok(())
+    }
+
+    /// Register the active microphone control channel for an audio transport session.
+    pub fn register_mic_controller(
+        &self,
+        instance_id: &InstanceId,
+        tx: mpsc::Sender<MicControlCommand>,
+    ) {
+        if let Ok(mut map) = self.mic_controllers.write() {
+            map.insert(instance_id.as_str().to_owned(), tx);
         }
+    }
+
+    /// Unregister the active microphone control channel when the session ends.
+    pub fn unregister_mic_controller(&self, instance_id: &InstanceId) {
+        if let Ok(mut map) = self.mic_controllers.write() {
+            map.remove(instance_id.as_str());
+        }
+    }
+
+    /// Route a host `SetMicActive` request to the active transport session.
+    pub async fn request_mic_active(&self, instance_id: &str, active: bool) -> Result<(), String> {
+        let tx = self
+            .mic_controllers
+            .read()
+            .ok()
+            .and_then(|map| map.get(instance_id).cloned())
+            .ok_or_else(|| {
+                format!("instance not connected or has no active mic session: {instance_id}")
+            })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(MicControlCommand::SetActive {
+            active,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| format!("mic session closed for {instance_id}"))?;
+        reply_rx
+            .await
+            .map_err(|_| format!("mic session dropped reply for {instance_id}"))?
+    }
+
+    /// Route a `ToggleCapture` gesture to the active transport session.
+    pub async fn request_toggle_capture(&self, instance_id: &InstanceId) -> Result<bool, String> {
+        let tx = self
+            .mic_controllers
+            .read()
+            .ok()
+            .and_then(|map| map.get(instance_id.as_str()).cloned())
+            .ok_or_else(|| format!("instance has no active mic session: {instance_id}"))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(MicControlCommand::ToggleCapture { reply: reply_tx })
+            .await
+            .map_err(|_| format!("mic session closed for {instance_id}"))?;
+        reply_rx
+            .await
+            .map_err(|_| format!("mic session dropped reply for {instance_id}"))?
+    }
+
+    /// Check whether host-side mute gating is active for `instance_id`.
+    pub fn is_muted(&self, instance_id: &InstanceId) -> bool {
+        self.instances
+            .read()
+            .ok()
+            .and_then(|map| map.get(instance_id.as_str()).map(|i| i.muted))
+            .unwrap_or(false)
+    }
+
+    /// Set host-side microphone mute gating for `instance_id`.
+    pub fn set_mic_muted(&self, instance_id: &str, muted: bool) -> bool {
+        let updated = {
+            let Ok(mut map) = self.instances.write() else {
+                return false;
+            };
+            let Some(info) = map.get_mut(instance_id) else {
+                return false;
+            };
+            info.muted = muted;
+            info.clone()
+        };
+        let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
+        true
+    }
+
+    /// Toggle host-side microphone mute gating for `instance_id`, returning the new state.
+    pub fn toggle_mic_muted(&self, instance_id: &InstanceId) -> Option<bool> {
+        let (next, updated) = {
+            let mut map = self.instances.write().ok()?;
+            let info = map.get_mut(instance_id.as_str())?;
+            info.muted = !info.muted;
+            (info.muted, info.clone())
+        };
+        let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
+        Some(next)
+    }
+
+    /// Resolve effective interaction model configuration after applying local instance override.
+    pub fn effective_interaction_model(
+        &self,
+        instance_id: &InstanceId,
+        profile_default: InteractionModelConfig,
+    ) -> InteractionModelConfig {
+        let _ = self;
+        load_instance_override(&instance_override_path(instance_id.as_str()))
+            .ok()
+            .and_then(|ov| ov.interaction_model)
+            .unwrap_or(profile_default)
     }
 
     /// Read current effective gain (in dB) for an instance.
@@ -395,14 +528,6 @@ impl DaemonState {
     }
 }
 
-/// Convert [`MicTriggerMode`] into its D-Bus wire string.
-pub const fn mic_trigger_str(mode: MicTriggerMode) -> &'static str {
-    match mode {
-        MicTriggerMode::PushToTalk => "push_to_talk",
-        MicTriggerMode::Toggle => "toggle",
-    }
-}
-
 fn compute_status(active_audio: &str, learn_instance: &str) -> String {
     if !learn_instance.is_empty() {
         "learning".into()
@@ -438,26 +563,76 @@ fn instance_override_path(instance_id: &str) -> PathBuf {
         .join(format!("{sanitized}.toml"))
 }
 
-fn load_instance_override(instance_id: &str) -> Option<InstanceOverride> {
-    let path = instance_override_path(instance_id);
-    let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str(&text).ok()
+fn load_instance_override(path: &Path) -> Result<InstanceOverride, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text)
+            .map_err(|e| format!("invalid settings {}: {}", path.display(), e.message())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(InstanceOverride::default()),
+        Err(err) => Err(format!("read {}: {err}", path.display())),
+    }
 }
 
-fn save_instance_bindings(instance_id: &str, bindings: Option<Vec<Binding>>) -> Result<(), String> {
-    let path = instance_override_path(instance_id);
-    let mut ov = load_instance_override(instance_id).unwrap_or_default();
-    ov.bindings = bindings;
+fn save_instance_bindings(
+    path: &Path,
+    update: impl FnOnce(&mut Option<Vec<Binding>>),
+) -> Result<Vec<Binding>, String> {
+    let mut ov = load_instance_override(path)?;
+    update(&mut ov.bindings);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
     }
     let body = toml::to_string_pretty(&ov).map_err(|e| format!("serialize override: {e}"))?;
-    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))
+    std::fs::write(path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(ov.bindings.unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_and_resetting_unversioned_bindings_preserves_other_settings() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("test.toml");
+        let original = r#"gain_db = 1.0
+[[bindings]]
+on = "menu"
+gesture = "tap"
+action = { type = "key", keys = ["KEY_RIGHTSHIFT"] }
+"#;
+        std::fs::write(&path, original).map_err(|e| e.to_string())?;
+        let loaded = load_instance_override(&path)?;
+        assert!(matches!(loaded.bindings.as_deref(), Some([_])));
+        assert_eq!(
+            std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+            original
+        );
+        let edited = save_instance_bindings(&path, |bindings| {
+            if let Some(first) = bindings.as_mut().and_then(|items| items.first_mut()) {
+                first.action = Action::None;
+            }
+        })?;
+        assert_eq!(edited.first().map(|b| &b.action), Some(&Action::None));
+        assert_eq!(load_instance_override(&path)?.bindings, Some(edited));
+        save_instance_bindings(&path, |bindings| *bindings = None)?;
+        let reset = load_instance_override(&path)?;
+        assert_eq!(reset.gain_db, Some(1.0));
+        assert_eq!(reset.bindings, None);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_toml_is_not_overwritten() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("test.toml");
+        std::fs::write(&path, "invalid").map_err(|e| e.to_string())?;
+        assert!(save_instance_bindings(&path, |bindings| *bindings = None).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+            "invalid"
+        );
+        Ok(())
+    }
 
     #[test]
     fn audio_level_events_require_a_connected_listener() {

@@ -9,7 +9,6 @@ mod svg_remote;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +19,9 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, canvas, div, img, px,
     rgb, rgba, size,
 };
+use vremote_core::CONFIG_SCHEMA_VERSION;
 use vremote_core::profile::{Action, Binding, GestureKind, MicActionOp, Profile};
+use vremote_core::registry::RemotesIndex;
 use vremote_dbus::RemoteInstanceInfo;
 
 use crate::app_i18n::{AppLocale, GuiI18n, registry_cache_dir};
@@ -79,7 +80,7 @@ impl BindingEditorState {
                 mic_choice: match op {
                     MicActionOp::ToggleMute => MicChoice::Mute,
                     MicActionOp::ToggleVinputSync => MicChoice::ToggleVinput,
-                    MicActionOp::PushToTalk | MicActionOp::ToggleCapture => MicChoice::Capture,
+                    MicActionOp::HoldToTalk | MicActionOp::ToggleCapture => MicChoice::Capture,
                 },
                 shell_input: String::new(),
             },
@@ -108,7 +109,7 @@ impl BindingEditorState {
         let op = match choice {
             MicChoice::Capture => {
                 if gesture == GestureKind::Hold {
-                    MicActionOp::PushToTalk
+                    MicActionOp::HoldToTalk
                 } else {
                     MicActionOp::ToggleCapture
                 }
@@ -135,8 +136,9 @@ struct VremoteAppView {
     audio_active: bool,
     audio_rms_db: f64,
     last_meter_notify: Option<Instant>,
-    profiles: BTreeMap<String, Profile>,
-    layouts: BTreeMap<String, RemoteLayout>,
+    library: CachedLibrary,
+    library_error: Option<String>,
+    binding_errors: HashSet<String>,
     rendered_layouts: BTreeMap<String, Arc<RenderedRemoteLayout>>,
     pending_layouts: HashSet<String>,
     failed_layouts: HashSet<String>,
@@ -157,7 +159,10 @@ impl VremoteAppView {
         let (bridge, mut events) = DbusBridge::spawn();
         let service_status =
             (!bridge.service(ServiceAction::Check)).then_some(ServiceStatus::Unavailable);
-        let (profiles, layouts) = load_cached_profiles_and_layouts();
+        let (library, library_error) = match CachedLibrary::load() {
+            Ok(cache) => (cache, None),
+            Err(err) => (CachedLibrary::default(), Some(err)),
+        };
 
         cx.spawn(async move |this, cx| {
             while let Some(first) = events.recv().await {
@@ -191,8 +196,9 @@ impl VremoteAppView {
             audio_active: false,
             audio_rms_db: -96.0,
             last_meter_notify: None,
-            profiles,
-            layouts,
+            library,
+            library_error,
+            binding_errors: HashSet::new(),
             rendered_layouts: BTreeMap::new(),
             pending_layouts: HashSet::new(),
             failed_layouts: HashSet::new(),
@@ -292,7 +298,8 @@ impl VremoteAppView {
                 instance_id,
                 bindings,
             } => {
-                if self.overrides.get(&instance_id) == Some(&bindings) {
+                let recovered = self.binding_errors.remove(&instance_id);
+                if !recovered && self.overrides.get(&instance_id) == Some(&bindings) {
                     return false;
                 }
                 self.overrides.insert(instance_id, bindings);
@@ -374,11 +381,23 @@ impl VremoteAppView {
                 self.vinput_sync = enabled;
                 true
             }
-            GuiBackendEvent::RegistrySynced => {
+            GuiBackendEvent::BindingError(id) => {
+                if self.current_instance().is_some_and(|i| i.instance_id == id) {
+                    self.editor = None;
+                }
+                self.binding_errors.insert(id);
+                true
+            }
+            GuiBackendEvent::RegistrySynced(result) => {
                 self.syncing_registry = false;
-                let (profiles, layouts) = load_cached_profiles_and_layouts();
-                self.profiles = profiles;
-                self.layouts = layouts;
+                match result.and_then(|()| CachedLibrary::load()) {
+                    Ok(cache) => self.library = cache,
+                    Err(err) => {
+                        self.library_error = Some(err);
+                        return true;
+                    }
+                }
+                self.library_error = None;
                 self.i18n = GuiI18n::load(self.i18n.locale());
                 self.layout_generation = self.layout_generation.wrapping_add(1);
                 self.rendered_layouts.clear();
@@ -396,10 +415,11 @@ impl VremoteAppView {
     fn active_profile_id(&self) -> &str {
         self.current_instance().map_or_else(
             || {
-                if self.profiles.contains_key("remote.xiaomi.rc001_ms") {
+                if self.library.profiles.contains_key("remote.xiaomi.rc001_ms") {
                     "remote.xiaomi.rc001_ms"
                 } else {
-                    self.profiles
+                    self.library
+                        .profiles
                         .keys()
                         .next()
                         .map_or("remote.xiaomi.rc001_ms", String::as_str)
@@ -432,19 +452,6 @@ impl VremoteAppView {
         let target = self.selected_button.clone();
         if let Some(inst) = self.current_instance() {
             let instance_id = inst.instance_id.clone();
-            let list = self.overrides.entry(instance_id.clone()).or_default();
-            if let Some(slot) = list
-                .iter_mut()
-                .find(|b| b.on == target && b.gesture == gesture)
-            {
-                slot.action = action.clone();
-            } else {
-                list.push(Binding {
-                    on: target.clone(),
-                    gesture,
-                    action: action.clone(),
-                });
-            }
             self.bridge.send(GuiCommand::SetBinding {
                 instance_id,
                 target,
@@ -542,7 +549,12 @@ impl VremoteAppView {
         {
             return;
         }
-        let Some(svg) = self.layouts.get(&profile_id).map(|l| l.svg().to_owned()) else {
+        let Some(svg) = self
+            .library
+            .layouts
+            .get(&profile_id)
+            .map(|l| l.svg().to_owned())
+        else {
             self.failed_layouts.insert(profile_id);
             return;
         };
@@ -585,7 +597,7 @@ impl VremoteAppView {
         let layout = self.active_layout();
         let device_title: SharedString = if let Some(inst) = self.current_instance() {
             self.i18n.remote_title(&inst.profile_id).to_owned().into()
-        } else if self.profiles.contains_key(profile_id) {
+        } else if self.library.profiles.contains_key(profile_id) {
             self.i18n.remote_title(profile_id).to_owned().into()
         } else {
             self.i18n.t("header.no_device").to_owned().into()
@@ -809,7 +821,7 @@ impl VremoteAppView {
 
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile_id = self.active_profile_id();
-        let profile = self.profiles.get(profile_id);
+        let profile = self.library.profiles.get(profile_id);
         let btn_title = self.i18n.button_label(profile_id, &self.selected_button);
 
         div()
@@ -855,7 +867,6 @@ impl VremoteAppView {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(inst) = this.current_instance() {
                                                     let id = inst.instance_id.clone();
-                                                    this.overrides.remove(&id);
                                                     this.editor = None;
                                                     this.bridge.send(GuiCommand::ResetBindings {
                                                         instance_id: id,
@@ -885,7 +896,21 @@ impl VremoteAppView {
                                     ),
                             ),
                     )
-                    .child(self.render_gestures_group(profile, cx)),
+                    .child({
+                        let mut gestures = div().flex().flex_col().gap(px(8.0));
+                        if self
+                            .current_instance()
+                            .is_some_and(|i| self.binding_errors.contains(&i.instance_id))
+                        {
+                            gestures = gestures.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x00fd_ba74))
+                                    .child(self.i18n.t("inspector.config_error").to_owned()),
+                            );
+                        }
+                        gestures.child(self.render_gestures_group(profile, cx))
+                    }),
             )
             .child(
                 div()
@@ -1078,13 +1103,25 @@ impl VremoteAppView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.cancel_raw_capture();
+                        let allow_capture = gesture == GestureKind::Hold
+                            || this
+                                .instances
+                                .get(this.selected_instance_idx)
+                                .is_some_and(|i| i.supports_toggle_capture);
                         if let Some(ed) = this.editor.as_mut() {
                             ed.mode = mode;
+                            if mode == EditorMode::Mic
+                                && ed.mic_choice == MicChoice::Capture
+                                && !allow_capture
+                            {
+                                ed.mic_choice = MicChoice::Mute;
+                            }
+                            let choice = ed.mic_choice;
                             window.focus(&this.focus_handle, cx);
                             if mode == EditorMode::None {
                                 this.apply_binding(gesture, Action::None);
                             } else if mode == EditorMode::Mic {
-                                let act = BindingEditorState::mic_action(gesture, ed.mic_choice);
+                                let act = BindingEditorState::mic_action(gesture, choice);
                                 this.apply_binding(gesture, act);
                             } else if mode == EditorMode::Key {
                                 this.begin_raw_capture(cx);
@@ -1234,16 +1271,30 @@ impl VremoteAppView {
         current: MicChoice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let supports_toggle = self
+            .instances
+            .get(self.selected_instance_idx)
+            .is_some_and(|i| i.supports_toggle_capture);
+        let allow_capture = gesture == GestureKind::Hold || supports_toggle;
+        let capture_label = if gesture == GestureKind::Hold {
+            "action.mic.hold_to_talk"
+        } else {
+            "action.mic.toggle_capture"
+        };
+
+        let mut options: Vec<(MicChoice, &'static str, &'static str)> = Vec::with_capacity(3);
+        if allow_capture {
+            options.push((MicChoice::Capture, "mic-capture", capture_label));
+        }
+        options.push((MicChoice::Mute, "mic-mute", "action.mic.mute"));
+        options.push((
+            MicChoice::ToggleVinput,
+            "mic-toggle-vinput",
+            "action.mic.toggle_vinput",
+        ));
+
         let mut row = div().flex().items_center().gap(px(8.0));
-        for (choice, id, label_key) in [
-            (MicChoice::Capture, "mic-capture", "action.mic.capture"),
-            (MicChoice::Mute, "mic-mute", "action.mic.mute"),
-            (
-                MicChoice::ToggleVinput,
-                "mic-toggle-vinput",
-                "action.mic.toggle_vinput",
-            ),
-        ] {
+        for (choice, id, label_key) in options {
             let selected = current == choice;
             row = row.child(
                 div()
@@ -1484,6 +1535,7 @@ impl VremoteAppView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if !this.syncing_registry {
                                             this.syncing_registry = true;
+                                            this.library_error = None;
                                             this.bridge.send(GuiCommand::SyncRegistry);
                                             cx.notify();
                                         }
@@ -1524,7 +1576,46 @@ impl VremoteAppView {
                     })
                     .child(search_display),
             )
+            .child(self.render_versions())
             .child(self.render_library_list(cx))
+    }
+
+    fn render_versions(&self) -> impl IntoElement {
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .text_xs()
+            .text_color(rgb(0x00ba_c4d6))
+            .child(format!(
+                "vremote {} · {} {CONFIG_SCHEMA_VERSION}",
+                env!("CARGO_PKG_VERSION"),
+                self.i18n.t("library.schema")
+            ));
+        if let Some(inst) = self
+            .current_instance()
+            .filter(|i| i.connected && !i.protocol_version.is_empty())
+        {
+            let model = match inst.interaction_model.as_str() {
+                "hold_to_talk" => self.i18n.t("action.mic.hold_to_talk"),
+                "press_to_talk" => self.i18n.t("library.press_to_talk"),
+                "on_request" => self.i18n.t("library.on_request"),
+                other => other,
+            };
+            details = details.child(format!(
+                "{} {} · {model}",
+                self.i18n.t("library.protocol"),
+                inst.protocol_version
+            ));
+        }
+        if let Some(error) = &self.library_error {
+            details = details.child(
+                div()
+                    .text_color(rgb(0x00fd_ba74))
+                    .child(format!("{} {error}", self.i18n.t("library.error"))),
+            );
+        }
+        details
     }
 
     fn render_library_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1540,7 +1631,7 @@ impl VremoteAppView {
             .flex_col();
 
         let mut shown = 0_usize;
-        for (id, profile) in &self.profiles {
+        for (id, profile) in &self.library.profiles {
             let title = self.i18n.remote_title(id).to_owned();
             if !query.is_empty()
                 && !title.to_ascii_lowercase().contains(&query)
@@ -1585,12 +1676,13 @@ impl VremoteAppView {
                         .flex_col()
                         .gap(px(2.0))
                         .child(div().text_sm().text_color(rgb(0x00ee_f1f6)).child(title))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x008a_94a6))
-                                .child(format!("{} · {}", profile.meta.vendor, profile.meta.model)),
-                        ),
+                        .child(div().text_xs().text_color(rgb(0x008a_94a6)).child(format!(
+                            "{} · {} · {} {}",
+                            profile.meta.vendor,
+                            profile.meta.model,
+                            self.i18n.t("library.resource"),
+                            self.library.versions.get(id).map_or("", String::as_str)
+                        ))),
                 )
                 .child(
                     div()
@@ -1651,9 +1743,8 @@ impl VremoteAppView {
     fn format_action(&self, action: &Action) -> String {
         match action {
             Action::Mic { op } => match op {
-                MicActionOp::PushToTalk | MicActionOp::ToggleCapture => {
-                    self.i18n.t("action.mic.capture").to_owned()
-                }
+                MicActionOp::HoldToTalk => self.i18n.t("action.mic.hold_to_talk").to_owned(),
+                MicActionOp::ToggleCapture => self.i18n.t("action.mic.toggle_capture").to_owned(),
                 MicActionOp::ToggleMute => self.i18n.t("action.mic.mute").to_owned(),
                 MicActionOp::ToggleVinputSync => self.i18n.t("action.mic.toggle_vinput").to_owned(),
             },
@@ -1711,37 +1802,38 @@ impl Render for VremoteAppView {
     }
 }
 
-fn load_cached_profiles_and_layouts() -> (BTreeMap<String, Profile>, BTreeMap<String, RemoteLayout>)
-{
-    let mut profiles = BTreeMap::new();
-    let mut layouts = BTreeMap::new();
+#[derive(Default)]
+struct CachedLibrary {
+    profiles: BTreeMap<String, Profile>,
+    layouts: BTreeMap<String, RemoteLayout>,
+    versions: BTreeMap<String, String>,
+}
 
-    let remotes_root = registry_cache_dir().join("resources/remotes");
-    let Ok(vendors) = std::fs::read_dir(&remotes_root) else {
-        return (profiles, layouts);
-    };
-
-    for vendor in vendors.flatten() {
-        let Ok(models) = std::fs::read_dir(vendor.path()) else {
-            continue;
+impl CachedLibrary {
+    fn load() -> Result<Self, String> {
+        let cache = registry_cache_dir();
+        let bytes = match std::fs::read(cache.join("registry/remotes.json")) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err.to_string()),
         };
-        for model in models.flatten() {
-            let dir: PathBuf = model.path();
-            let profile_path = dir.join("profile.toml");
-            let svg_path = dir.join("layout.svg");
-            if let Ok(text) = std::fs::read_to_string(&profile_path)
-                && let Ok(profile) = Profile::from_toml_str(&text)
-            {
-                let id = profile.meta.id.clone();
-                if let Some(layout) = RemoteLayout::load(&svg_path) {
-                    layouts.insert(id.clone(), layout);
-                }
-                profiles.insert(id, profile);
+        let index = RemotesIndex::from_json(&bytes).map_err(|err| err.to_string())?;
+        let mut library = Self::default();
+        for item in index.items {
+            let dir = cache.join(item.resource_dir());
+            let text =
+                std::fs::read_to_string(dir.join("profile.toml")).map_err(|e| e.to_string())?;
+            let profile = item
+                .parse_profile(&text)
+                .map_err(|e| format!("{}: {e}", item.id))?;
+            if let Some(layout) = RemoteLayout::load(&dir.join("layout.svg")) {
+                library.layouts.insert(item.id.clone(), layout);
             }
+            library.versions.insert(item.id.clone(), item.version);
+            library.profiles.insert(item.id, profile);
         }
+        Ok(library)
     }
-
-    (profiles, layouts)
 }
 
 const METER_REDRAW_INTERVAL: Duration = Duration::from_millis(50);

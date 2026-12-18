@@ -62,7 +62,7 @@ mod tests {
     fn generates_deduplicated_uaccess_rules_and_skips_wildcards() -> Result<(), CoreError> {
         let xiaomi = Profile::from_toml_str(
             r#"
-schema_version = 3
+schema_version = "0.2.0"
 [meta]
 id = "remote.xiaomi.ble_voice_2717_32b8"
 vendor = "xiaomi"
@@ -80,7 +80,7 @@ grab = true
         )?;
         let generic = Profile::from_toml_str(
             r#"
-schema_version = 3
+schema_version = "0.2.0"
 [meta]
 id = "remote.generic.atvv"
 vendor = "generic"

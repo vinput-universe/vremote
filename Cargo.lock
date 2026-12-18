@@ -6290,15 +6290,17 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vremote-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "futures",
  "hex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "vremote-core",
  "vremote-dbus",
@@ -6307,7 +6309,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6317,7 +6319,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bluer",
  "evdev",
@@ -6326,6 +6328,7 @@ dependencies = [
  "ringbuf",
  "rustix",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
@@ -6338,7 +6341,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-dbus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6347,7 +6350,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "evdev",
  "futures",

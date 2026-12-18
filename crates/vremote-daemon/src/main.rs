@@ -8,6 +8,7 @@ mod dbus_server;
 mod input;
 mod pipewire_mic;
 mod state;
+mod voice_session;
 
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ async fn main() {
 
     info!(
         profile_count = profiles.len(),
-        schema = vremote_core::PROFILE_SCHEMA_VERSION,
+        schema = vremote_core::CONFIG_SCHEMA_VERSION,
         bus = vremote_dbus::BUS_NAME,
         "Starting vremote-daemon"
     );

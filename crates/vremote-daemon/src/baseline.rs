@@ -2,49 +2,35 @@
 
 use std::path::PathBuf;
 
-use tracing::{info, warn};
+use tracing::warn;
 use vremote_core::profile::Profile;
+use vremote_core::registry::RemotesIndex;
 
 /// Load all locally synced remote profiles from the registry cache directory.
 pub fn load_baseline_profiles() -> Vec<Profile> {
     let mut profiles = Vec::new();
-    let remotes_root = registry_cache_dir().join("resources/remotes");
-
-    let Ok(vendors) = std::fs::read_dir(&remotes_root) else {
-        warn!(
-            path = %remotes_root.display(),
-            "No synced remote profiles found; run `vremote profile sync` to download upstream profiles"
-        );
-        return profiles;
+    let cache = registry_cache_dir();
+    let path = cache.join("registry/remotes.json");
+    let index = match std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| RemotesIndex::from_json(&bytes).map_err(|e| e.to_string()))
+    {
+        Ok(index) => index,
+        Err(err) => {
+            warn!(path = %path.display(), "Cannot load registry: {err}. Run vremote profile sync");
+            return profiles;
+        }
     };
-
-    for vendor in vendors.flatten() {
-        let Ok(models) = std::fs::read_dir(vendor.path()) else {
-            continue;
-        };
-        for model in models.flatten() {
-            let path = model.path().join("profile.toml");
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                match Profile::from_toml_str(&text) {
-                    Ok(p) => {
-                        info!(id = %p.meta.id, path = %path.display(), "Loaded synced remote profile");
-                        profiles.push(p);
-                    }
-                    Err(err) => {
-                        warn!(path = %path.display(), "Ignoring invalid synced profile: {err}");
-                    }
-                }
-            }
+    for item in index.items {
+        let path = cache.join(item.resource_dir()).join("profile.toml");
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| item.parse_profile(&text).map_err(|e| e.to_string()))
+        {
+            Ok(profile) => profiles.push(profile),
+            Err(err) => warn!(path = %path.display(), "Ignoring invalid synced profile: {err}"),
         }
     }
-
-    if profiles.is_empty() {
-        warn!(
-            path = %remotes_root.display(),
-            "Registry cache contains 0 valid profiles; run `vremote profile sync`"
-        );
-    }
-
     profiles
 }
 

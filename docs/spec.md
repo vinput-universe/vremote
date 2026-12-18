@@ -1,4 +1,4 @@
-# `vremote` v3 协议与架构规范
+# `vremote` 协议与架构规范
 
 > 定位：面向 Linux 桌面的**多设备语音遥控器驱动、常驻统一 PipeWire 虚拟麦克风与可视化按键手势配置器**。
 > 技术栈：**全栈 Rust**（Daemon：`bluer` + `pipewire-rs` + `evdev`/`uinput` + `zbus`；GUI：**GPUI** + `usvg`）。
@@ -53,23 +53,23 @@ vinput-universe/vinput-registry/
   "version": 1,
   "items": [
     {
-      "id": "remote.xiaomi.ble_voice_2717_32b8",
-      "short_id": "xiaomi-ble-voice",
+      "id": "remote.xiaomi.rc001_ms",
+      "short_id": "xiaomi-rc001-ms",
       "profile_urls": [
-        "https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/ble_voice_2717_32b8/profile.toml",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/ble_voice_2717_32b8/profile.toml",
-        "https://ghfast.top/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/ble_voice_2717_32b8/profile.toml"
+        "https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/rc001_ms/profile.toml",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/rc001_ms/profile.toml",
+        "https://ghfast.top/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/rc001_ms/profile.toml"
       ],
       "profile_sha256": "<sha256>",
       "layout_urls": [
-        "https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/ble_voice_2717_32b8/layout.svg",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/ble_voice_2717_32b8/layout.svg",
-        "https://ghfast.top/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/ble_voice_2717_32b8/layout.svg"
+        "https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/rc001_ms/layout.svg",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/rc001_ms/layout.svg",
+        "https://ghfast.top/https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/resources/remotes/xiaomi/rc001_ms/layout.svg"
       ],
       "layout_sha256": "<sha256>",
-      "readme_url": "https://github.com/vinput-universe/vinput-registry/blob/main/resources/remotes/xiaomi/ble_voice_2717_32b8/README.md",
-      "version": "1.0.0",
-      "vremote_version": ">= 0.1.0"
+      "readme_url": "https://github.com/vinput-universe/vinput-registry/blob/main/resources/remotes/xiaomi/rc001_ms/README.md",
+      "version": "1.1.0",
+      "schema_version": "0.2.0"
     }
   ]
 }
@@ -148,7 +148,33 @@ vinput-universe/vinput-registry/
 
 ---
 
-## 3. 统一驱动架构与声明式配置协议（`profile.toml` v3）
+## 3. 统一驱动架构与声明式配置协议
+
+### 3.0 配置协议版本
+
+`schema_version` 是首次引入当前配置格式的 vremote 版本号，使用不带 `v` 的完整字符串。当前为 `"0.2.0"`。只有格式或语义发生变化时才更新 `CONFIG_SCHEMA_VERSION`。例如只修复界面的 0.2.1 仍可使用 0.2.0 的配置。
+
+| 字段 | 用途 |
+| --- | --- |
+| `VERSION` 和 Cargo workspace 版本 | 本次软件发布 |
+| `registry/remotes.json` 顶层 `version` | 索引格式 |
+| 每个条目的 `version` | 设备资源修订号，按设备单独更新 |
+| 索引条目和 Profile 的 `schema_version` | 必须与客户端支持的配置协议完全相等 |
+| 实例文件的 `schema_version` | 保存时记录当前协议版本，读取时忽略 |
+| `protocol_version` | 遥控器握手时报告的硬件协议版本 |
+
+发布新配置协议时，同步更新两个仓库的版本常量、全部 Profile、索引条目和 SHA-256。同步先在临时目录中校验索引、配置与资源，成功后整体替换缓存。失败时保留当前缓存。常驻 daemon 在启动时加载设备库，更新后需重启服务。
+
+实例文件示例（`~/.config/vremote/instances/<id>.toml`）
+
+```toml
+schema_version = "0.2.0"
+gain_db = 3.0
+interaction_model = "hold_to_talk"
+```
+
+实例文件缺失时使用设备默认值。daemon 按当前字段解析已有实例，版本号缺失或不同不影响加载、编辑和重置。读取和同步上游都不会改写实例文件。
+
 
 ### 3.1 输入面统一 + 音频面三段正交解耦
 
@@ -159,19 +185,20 @@ vinput-universe/vinput-registry/
   evdev / hidraw ─▶ Gesture FSM (tap / double_tap / hold / chord) ─▶ Action Sink (uinput / vinput / shell)
                          │ (可选：按键触发开关麦 / 状态联动)
                          ▼
-[AudioPlane — Transport × Deframer × Codec 三段正交组合]
-  1. Transport : atvv | hidraw_report | pipewire_capture | apple_siri | none
-  2. Deframer  : atvv_6b | header_strip | apple_siri_101b | passthrough
-  3. Codec     : ima_adpcm | opus | pcm_s16le | msbc
+[AudioPlane — Transport × VoiceProtocol(Dialect) × Codec 正交解耦]
+  1. Transport     : BlueZ GATT (atvv) | hidraw_report | pipewire_capture | apple_siri | none
+  2. VoiceProtocol : `vremote_core::protocol::VoiceProtocol` 抽象 + 工厂（按 `transport` 实例化）
+                     └─ ATVV 内部分 `AtvvDialect`（v0.4e `0x0004` / v1.0 `0x0100`），协议版本自动决定帧解包格式
+  3. Codec / DSP   : ima_adpcm | opus | pcm_s16le | msbc + 8k→16k 重采样 + 单设备 gain_db + 主机侧静音门控
                          │
                          ▼
-             统一 PipeWire 常驻虚拟麦（16kHz / mono / S16_LE + 单设备增益 + 多设备仲裁）
+             统一 `VoiceSession` + PipeWire 常驻虚拟麦（16kHz / mono / S16_LE + 多设备仲裁）
 ```
 
 Rust 代码只维护上述通用积木；**`profile.toml` 是每种型号的声明式装配图纸**（设备匹配 + `udev` 白名单 + 音频管道拼装 + 硬件 quirks 调优 + 按键归一化与默认手势），90% 新设备只需提交 `profile.toml` 与 `layout.svg`，无需修改 Rust 代码。
 
 - **实施节奏**：
-  - **P0（覆盖 ~50%+）**：`InputPlane` + `atvv` + `atvv_6b` + `ima_adpcm` + PipeWire 常驻虚拟麦
+  - **P0（覆盖 ~50%+）**：`InputPlane` + `VoiceProtocol`/`AtvvProtocol`（统一 v0.4e & v1.0）+ `ima_adpcm` + PipeWire 常驻虚拟麦
   - **P1（覆盖 ~90%）**：`hidraw_report`（Telink/Nordic/Fire TV）+ `pipewire_capture`（G10S/G20S/MX3 等 2.4G UAC）+ `opus`
   - **P2（特色生态）**：Apple Siri Remote（含触控板）、LG Magic Remote（IMU 飞鼠）等社区扩展
 
@@ -180,7 +207,7 @@ Rust 代码只维护上述通用积木；**`profile.toml` 是每种型号的声�
 > **同 `VID:PID` 多外观消歧**：不同型号可能共用 `VID:PID`（如小米 `2717:32b8` 同时包含 `RC001-MS` 与 `RC003-MS`），`[match]` 支持按 BLE DIS `model_number`（`0x2a24`）、`version`（`id/version`）、`name` 逐级精准匹配，同时 `InstanceOverride` 支持 `profile_override` 手动切换外观/型号兜底。
 
 ```toml
-schema_version = 3
+schema_version = "0.2.0"
 
 [meta]
 id = "remote.xiaomi.rc001_ms"                           # 展示名/描述由 vinput-registry/i18n/<locale>.json 提供
@@ -197,16 +224,16 @@ model_number = "RC001"                                  # 可选：BLE DIS 0x2a2
 service_uuid = "ab5e0001-5a21-4f05-bc7d-af01f617b664"   # 可选
 
 [audio]
-# 三段正交组合：
-# - ATVV（小米/极米/当贝/Shield）：transport=atvv + deframer=atvv_6b + codec=ima_adpcm|opus
+# 音频管线装配：
+# - ATVV（小米/Chromecast/G20S Pro/极米/当贝/Shield）：transport=atvv + codec=ima_adpcm
+#   （ATVV 的 v0.4e 6 字节帧头 vs v1.0 无头连续流由 `CAPS_RESP` 协商版本自动选择，无需手填 deframer）
 # - 私有 HID（Telink/Nordic/Fire TV）：transport=hidraw_report + deframer=header_strip + codec=ima_adpcm|opus
 # - 2.4G UAC（G10S/G20S/MX3）：transport=pipewire_capture + deframer=passthrough + codec=pcm_s16le
 # - Apple Siri Remote：transport=apple_siri + deframer=apple_siri_101b + codec=opus
 # - 无麦遥控器/翻页笔：transport=none
 transport = { kind = "atvv", tx_uuid = "ab5e0002-5a21-4f05-bc7d-af01f617b664", rx_uuid = "ab5e0003-5a21-4f05-bc7d-af01f617b664", ctl_uuid = "ab5e0004-5a21-4f05-bc7d-af01f617b664" }
-deframer  = { kind = "atvv_6b" }                        # 3B App(seq BE + pad) + 3B DVI(pred BE + idx) + 128B
 codec     = { kind = "ima_adpcm", preferred_sample_rate = 16000 } # 协商优先 16kHz，回退 8kHz 自动重采样
-mic_trigger = "push_to_talk"                            # "push_to_talk" | "toggle"
+interaction_model = "hold_to_talk"                      # "auto" | "on_request" | "press_to_talk" | "hold_to_talk"
 default_gain_db = 0.0
 
 [input]
@@ -229,7 +256,7 @@ evdev = "KEY_SEARCH"
 [[input.bindings]]
 on = "voice"
 gesture = "hold"
-action = { type = "mic", op = "push_to_talk" }
+action = { type = "mic", op = "hold_to_talk" }
 
 [[input.bindings]]
 on = "voice"
@@ -246,10 +273,18 @@ action = { type = "key", keys = ["KEY_LEFTALT", "KEY_TAB"] }
 
 ## 4. 多设备蓝牙切换与热插拔机制
 
-### 4.1 休眠重连与 `evdev` 编号漂移
-- **BlueZ 侧**：`bluer` 持续监听 `org.bluez` 的 `InterfacesAdded` 与 `PropertiesChanged`（`Connected` / `ServicesResolved`）。休眠断连后保留实例状态；重连后自动重新订阅 `RX`+`CTL` 并走 `GET_CAPS` 握手。
-- **`evdev` 侧**：监听内核 `udev` netlink 热插拔事件，通过 `ATTRS{uniq}`（蓝牙 MAC）或 USB `serial`/`phys` 自动把新分配的 `/dev/input/eventY` 重新挂载到对应 `instance_id`。
-- **ATVV 停止信号双兼容**：状态机同时兼容 `AUDIO_STOP (0x00)` 与 Toggle 模式下再次发来的 `START_SEARCH (0x08)`。
+### 4.1 休眠重连、`evdev` 编号漂移与 ATVV 多版本统一协议
+- **BlueZ 侧**：`bluer` 持续监听 `org.bluez` 的 `InterfacesAdded` 与 `PropertiesChanged`（`Connected` / `ServicesResolved`）。休眠断连后保留实例状态；重连后自动重新订阅 `RX`+`CTL` 并发送 6 字节 `GET_CAPS` (`[0x0A, 0x01, 0x00, 0x00, 0x03, supported_models]`) 握手。
+- **`evdev` 侧**：通过 Tokio `AsyncFd<OwnedFd>` 监听 `inotify` 目录事件，按 `ATTRS{uniq}`（蓝牙 MAC）或 USB `serial`/`phys` 自动将重排后的 `/dev/input/eventY` 重新挂载到对应 `instance_id`。
+- **ATVV 双版本方言（`AtvvDialect`）**：
+  - **v0.4e (`0x0004`)**：`CAPS_RESP` 为 2 字节大端 codec 掩码 + `frame_size` + `bytes_per_char`，无交互模型字节（固定 `on_request`）；音频帧带 6 字节头（逐帧重置 ADPCM 状态）；`MIC_OPEN` 为 `[0x0C, 0x00, codec]`、`MIC_CLOSE` 为 `[0x0D]`；无 `MIC_EXTEND`（保活回退重发 `MIC_OPEN`）。
+  - **v1.0 (`0x0100`)**：`CAPS_RESP` 为 1 字节 codec 掩码 + 1 字节 `interaction_model` + `frame_size` + `extra(DLE)`；音频帧无头连续 ADPCM 流，收到 `AUDIO_SYNC (0x0A)` 时重置 predictor/step_index 并支持 16kHz↔8kHz 动态切换；`AUDIO_START` 携带 `(reason, codec, stream_id)`，`AUDIO_STOP` 携带 `reason`（`0x00` MIC_CLOSE / `0x02` HoldToTalkRelease / `0x04` UpcomingStream / `0x08` TransferTimeout / `0x10` NotificationsDisabled）；`MIC_CLOSE`/`MIC_EXTEND` 必须携带当前活跃 `stream_id`；`MIC_OPEN_ERROR(0x0F80)` 不得中断进行中的 `hold_to_talk`/`press_to_talk` 流。
+- **三种交互模型与统一动作语义**：
+  - **`on_request` (`0x00`)**：遥控器每次按语音键发 `START_SEARCH (0x08)`，主机发 `MIC_OPEN` 开麦，流中再次 `START_SEARCH` 或主机动作发 `MIC_CLOSE` 停麦（支持点按开关麦）。
+  - **`press_to_talk` (`0x01`)**：按下发 `AUDIO_START(reason=1)`，松手不停止，持续到主机 `MIC_CLOSE(stream_id)` 或远端超时（支持点按开关麦）。
+  - **`hold_to_talk` (`0x03`)**：按下发 `AUDIO_START(reason=3)`、松手固件立即 `AUDIO_STOP(reason=2)`；主机拒绝无效的 `toggle_capture`/`SetMicActive(true)`，仅保留主动中止 `SetMicActive(false)` 与长按期每 8 秒一次 `MIC_EXTEND` 保活（覆盖 15–60s Audio Transfer Timeout）。
+  - **`toggle_mute`**：主机侧静音门控（将推入虚拟麦与 `vinput_sync` 的 PCM 置零），适用于所有交互模型。
+  - 固件存在协商谎报（如 RC001-MS）时，可通过 `profile.toml` 或实例覆盖中的 `interaction_model = "hold_to_talk"` 声明式覆写，绝不在 Rust 代码中按 VID:PID 分支。
 
 ### 4.2 常驻统一 PipeWire 虚拟麦与多设备仲裁
 - **常驻不销毁**：Daemon 在独立 OS 线程运行 PipeWire `MainLoopRc`，暴露唯一常驻 `Audio/Source` 节点（默认 `vremote`，描述随 locale 渲染），设置 `node.pause-on-idle = false`、`node.suspend-on-idle = false`。空闲/休眠时输出静音，切换遥控器时下游应用永不掉麦。
@@ -258,7 +293,7 @@ action = { type = "key", keys = ["KEY_LEFTALT", "KEY_TAB"] }
 
 ---
 
-## 5. 交互式 SVG 布局协议（`layout.svg` v3）
+## 5. 交互式 SVG 布局协议（`layout.svg`）
 
 - 必须声明显式 `viewBox="0 0 W H"`；禁止 `<script>`、`<foreignObject>`、外部 `<image>`、SMIL `<animate>` 及内嵌多语言 `<text>`（图标纯 `<path>`，文字标签统一由 GPUI 按 i18n 渲染，避免 SVG 绑定单一语言或字体缺失）。
 - 约定语义 `id`：
@@ -290,10 +325,18 @@ KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinpu
 
 | 类型 | 名称 | 语义 |
 | :--- | :--- | :--- |
-| Method | `ListInstances()` | 返回所有已发现/已配对遥控器实例（`instance_id`, `profile_id`, `connected`, `active_audio`, `battery`, `pipewire_node`；展示名由 GUI 按 `profile_id` 查 i18n 渲染） |
-| Method | `ReloadConfig()` | 热重载上游 Profile、i18n 词典与用户实例覆盖配置 |
+| Method | `GetStatus()` | 返回 Daemon 运行态、PipeWire 节点名、活跃麦实例、连接数、学习模式与 `vinput_sync` |
+| Method | `ListInstances()` | 返回所有遥控器实例（含 `instance_id`, `profile_id`, `connected`, `active_audio`, `muted`, `battery`, `gain_db`, `protocol_version`, `interaction_model`, `supports_toggle_capture`） |
+| Method | `ReloadConfig()` | 目前仅记录请求，尚未实现运行时重载 |
 | Method | `SetLearnMode(instance_id, enabled)` | 开启按键学习模式（暂停映射执行，仅推送原始 `evdev` 键码给 GUI） |
-| Method | `SetMicActive(instance_id, active)` | 手动开/关指定遥控器的麦克风采集 |
-| Signal | `InstanceChanged(instance_id, connected, active_audio, battery)` | 多设备连接、休眠、切换与电量实时同步 |
-| Signal | `ButtonEvent(instance_id, button_id, raw_code, phase, gesture)` | 实时按键与手势事件，驱动 GPUI 对应设备 SVG 高亮按压动画 |
-| Signal | `AudioLevel(instance_id, active, rms_db)` | 录音期间约 30Hz 推送电平，驱动 `mic-hole` 声波动画 |
+| Method | `SetMicActive(instance_id, active)` | 手动开/关指定遥控器的麦克风采集（`hold_to_talk` 设备拒绝主动开麦，允许中止当前流） |
+| Method | `SetMicMuted(instance_id, muted)` | 开启/关闭指定遥控器的主机侧静音门控 |
+| Method | `SetInstanceProfile(instance_id, profile_id)` | 手动覆盖实例 Profile（空字符串恢复自动匹配） |
+| Method | `SetInstanceGain(instance_id, gain_db)` | 调整并更新单设备麦克风增益（dB） |
+| Method | `SetVinputSync(enabled)` | 开启/关闭与 `org.vinput.Daemon.TranscribeStream` 的语音联动 |
+| Method | `SetAudioLevelListener(unique_name)` | GUI 按自身唯一总线名订阅录音电平；对端断开时 Daemon 自动回收订阅 |
+| Method | `GetInstanceBindings / SetInstanceBinding / ResetInstanceBindings` | 查询、保存与重置实例级按键手势覆盖配置 |
+| Signal | `InstanceChanged(info)` | 多设备连接、休眠、切换、协商能力、静音与电量实时同步 |
+| Signal | `ButtonEvent(event)` | 实时按键与手势事件，驱动 GPUI 对应设备 SVG 高亮按压动画 |
+| Signal | `AudioLevel(instance_id, active, rms_db)` | 录音期间按需约 15Hz 推送电平给已注册监听者，停麦时推送一次 `active=false` |
+| Signal | `VinputSyncChanged(enabled)` | `vinput_sync` 状态变化时实时同步到 GUI |
