@@ -15,6 +15,7 @@ evdev.workspace = true
 futures.workspace = true
 pipewire.workspace = true
 ringbuf.workspace = true
+rustix = { version = "1", features = ["event", "fs"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

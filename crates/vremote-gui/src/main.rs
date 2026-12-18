@@ -4,13 +4,14 @@ mod app_i18n;
 mod dbus_bridge;
 mod keymap;
 mod raw_key_capture;
+mod service;
 mod svg_remote;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -24,8 +25,9 @@ use vremote_dbus::RemoteInstanceInfo;
 use crate::app_i18n::{AppLocale, GuiI18n, registry_cache_dir};
 use crate::dbus_bridge::{DbusBridge, GuiBackendEvent, GuiCommand};
 use crate::keymap::{format_evdev_keys, pretty_key_name};
-use crate::raw_key_capture::{CaptureSession, CaptureUpdate, start_raw_capture};
-use crate::svg_remote::{RenderedRemoteLayout, load_remote_layout};
+use crate::raw_key_capture::{CaptureUpdate, start_raw_capture};
+use crate::service::{ServiceAction, ServiceStatus};
+use crate::svg_remote::{RemoteLayout, RenderedRemoteLayout};
 
 const STAGE_SVG_HEIGHT: f32 = 416.0;
 
@@ -123,6 +125,7 @@ struct VremoteAppView {
     i18n: GuiI18n,
     bridge: DbusBridge,
     daemon_online: bool,
+    service_status: Option<ServiceStatus>,
     vinput_sync: bool,
     instances: Vec<RemoteInstanceInfo>,
     selected_instance_idx: usize,
@@ -130,14 +133,15 @@ struct VremoteAppView {
     pressed_buttons: HashSet<String>,
     audio_active: bool,
     audio_rms_db: f64,
+    last_meter_notify: Option<Instant>,
     profiles: BTreeMap<String, Profile>,
-    layouts: BTreeMap<String, RenderedRemoteLayout>,
+    layouts: BTreeMap<String, RemoteLayout>,
     overrides: BTreeMap<String, Vec<Binding>>,
     editor: Option<BindingEditorState>,
     show_library: bool,
     library_query: String,
     syncing_registry: bool,
-    capture_session: Option<CaptureSession>,
+    capture_session: Option<gpui::Task<()>>,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -145,16 +149,19 @@ impl VremoteAppView {
     fn new(cx: &mut Context<Self>) -> Self {
         let locale = AppLocale::detect();
         let i18n = GuiI18n::load(locale);
-        let bridge = DbusBridge::spawn();
+        let (bridge, mut events) = DbusBridge::spawn();
+        let service_status =
+            (!bridge.service(ServiceAction::Check)).then_some(ServiceStatus::Unavailable);
         let (profiles, layouts) = load_cached_profiles_and_layouts();
 
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+            while let Some(first) = events.recv().await {
                 let updated = this.update(cx, |view, cx| {
-                    if view.drain_backend_events() {
+                    let mut changed = view.apply_backend_event(first);
+                    while let Ok(event) = events.try_recv() {
+                        changed |= view.apply_backend_event(event);
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -170,6 +177,7 @@ impl VremoteAppView {
             i18n,
             bridge,
             daemon_online: false,
+            service_status,
             vinput_sync: false,
             instances: Vec::new(),
             selected_instance_idx: 0,
@@ -177,6 +185,7 @@ impl VremoteAppView {
             pressed_buttons: HashSet::new(),
             audio_active: false,
             audio_rms_db: -96.0,
+            last_meter_notify: None,
             profiles,
             layouts,
             overrides: BTreeMap::new(),
@@ -189,98 +198,112 @@ impl VremoteAppView {
         }
     }
 
-    fn drain_backend_events(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(evt) = self.bridge.events_rx.try_recv() {
-            changed = true;
-            self.apply_backend_event(evt);
-        }
-        if self.drain_capture_updates() {
-            changed = true;
-        }
-        changed
-    }
-
-    fn drain_capture_updates(&mut self) -> bool {
-        let mut updates = Vec::new();
-        if let Some(session) = &self.capture_session {
-            while let Ok(u) = session.rx.try_recv() {
-                updates.push(u);
-            }
-        }
-        if updates.is_empty() {
-            return false;
-        }
-        for update in updates {
-            match update {
-                CaptureUpdate::Pending(mods) => {
-                    if let Some(ed) = self.editor.as_mut() {
-                        ed.pending_mods = mods;
-                    }
-                }
-                CaptureUpdate::Completed(keys) => {
-                    self.capture_session = None;
-                    if let Some(ed) = self.editor.as_mut() {
-                        let gesture = ed.gesture;
-                        ed.keys.clone_from(&keys);
-                        ed.pending_mods.clear();
-                        ed.recording_key = false;
-                        self.apply_binding(gesture, Action::Key { keys });
-                    }
-                }
-                CaptureUpdate::Cancelled => {
-                    self.capture_session = None;
-                    if let Some(ed) = self.editor.as_mut() {
-                        ed.pending_mods.clear();
-                        ed.recording_key = false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn begin_raw_capture(&mut self) {
-        if let Some(prev) = self.capture_session.take() {
-            prev.cancel();
-        }
+    fn begin_raw_capture(&mut self, cx: &mut Context<Self>) {
+        self.capture_session = None;
         if let Some(ed) = self.editor.as_mut() {
             ed.recording_key = true;
             ed.pending_mods.clear();
         }
-        self.capture_session = Some(start_raw_capture());
+        let mut session = start_raw_capture();
+        self.capture_session = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let update = session.next_update().await;
+                let done = !matches!(update, CaptureUpdate::Pending(_));
+                let result = this.update(cx, |view, cx| {
+                    if view.apply_capture_update(update) {
+                        cx.notify();
+                    }
+                });
+                if done || result.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn apply_capture_update(&mut self, update: CaptureUpdate) -> bool {
+        match update {
+            CaptureUpdate::Pending(mods) => {
+                if let Some(ed) = self.editor.as_mut()
+                    && ed.pending_mods != mods
+                {
+                    ed.pending_mods = mods;
+                    return true;
+                }
+                false
+            }
+            CaptureUpdate::Completed(keys) => {
+                self.cancel_raw_capture();
+                if let Some(ed) = self.editor.as_mut() {
+                    let gesture = ed.gesture;
+                    ed.keys.clone_from(&keys);
+                    self.apply_binding(gesture, Action::Key { keys });
+                }
+                true
+            }
+            CaptureUpdate::Cancelled => {
+                let had_capture = self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.recording_key || !ed.pending_mods.is_empty());
+                self.cancel_raw_capture();
+                had_capture
+            }
+        }
     }
 
     fn cancel_raw_capture(&mut self) {
-        if let Some(prev) = self.capture_session.take() {
-            prev.cancel();
-        }
+        self.capture_session = None;
         if let Some(ed) = self.editor.as_mut() {
             ed.recording_key = false;
             ed.pending_mods.clear();
         }
     }
 
-    fn apply_backend_event(&mut self, evt: GuiBackendEvent) {
+    /// Apply a backend event and return whether the visible UI changed.
+    fn apply_backend_event(&mut self, evt: GuiBackendEvent) -> bool {
         match evt {
             GuiBackendEvent::Snapshot { status, instances } => {
+                let was_online = self.daemon_online;
+                let old_sync = self.vinput_sync;
+                let instances_changed = self.instances != instances;
+                let old_index = self.selected_instance_idx;
                 self.daemon_online = true;
                 self.vinput_sync = status.vinput_sync;
                 self.instances = instances;
                 if self.selected_instance_idx >= self.instances.len() {
                     self.selected_instance_idx = 0;
                 }
+                !was_online
+                    || old_sync != self.vinput_sync
+                    || instances_changed
+                    || old_index != self.selected_instance_idx
             }
             GuiBackendEvent::BindingOverrides {
                 instance_id,
                 bindings,
             } => {
+                if self.overrides.get(&instance_id) == Some(&bindings) {
+                    return false;
+                }
                 self.overrides.insert(instance_id, bindings);
+                true
+            }
+            GuiBackendEvent::Service(status) => {
+                if self.service_status == Some(status) {
+                    return false;
+                }
+                self.service_status = Some(status);
+                true
             }
             GuiBackendEvent::Disconnected => {
+                let changed = self.daemon_online
+                    || self.audio_active
+                    || self.audio_rms_db.to_bits() != (-96.0_f64).to_bits();
                 self.daemon_online = false;
                 self.audio_active = false;
                 self.audio_rms_db = -96.0;
+                changed
             }
             GuiBackendEvent::InstanceChanged(info) => {
                 if let Some(slot) = self
@@ -288,10 +311,14 @@ impl VremoteAppView {
                     .iter_mut()
                     .find(|i| i.instance_id == info.instance_id)
                 {
+                    if *slot == info {
+                        return false;
+                    }
                     *slot = info;
                 } else {
                     self.instances.push(info);
                 }
+                true
             }
             GuiBackendEvent::ButtonEvent(evt) => {
                 let target_id = if evt.button_id.is_empty() {
@@ -301,24 +328,42 @@ impl VremoteAppView {
                 };
                 match evt.phase.as_str() {
                     "down" => {
-                        self.pressed_buttons.insert(target_id.clone());
-                        if !target_id.is_empty() && self.selected_button != target_id {
+                        let mut changed = self.pressed_buttons.insert(target_id.clone());
+                        if self.capture_session.is_none()
+                            && !target_id.is_empty()
+                            && self.selected_button != target_id
+                        {
                             self.selected_button = target_id;
                             self.editor = None;
+                            changed = true;
                         }
+                        changed
                     }
-                    "up" => {
-                        self.pressed_buttons.remove(&target_id);
-                    }
-                    _ => {}
+                    "up" => self.pressed_buttons.remove(&target_id),
+                    _ => false,
                 }
             }
             GuiBackendEvent::AudioLevel { active, rms_db } => {
+                let active_changed = self.audio_active != active;
+                let value_changed = self.audio_rms_db.to_bits() != rms_db.to_bits();
                 self.audio_active = active;
                 self.audio_rms_db = rms_db;
+                let now = Instant::now();
+                let since_last = self
+                    .last_meter_notify
+                    .map(|last| now.saturating_duration_since(last));
+                let redraw = should_redraw_meter(active_changed, active, value_changed, since_last);
+                if redraw {
+                    self.last_meter_notify = Some(now);
+                }
+                redraw
             }
             GuiBackendEvent::VinputSyncChanged(enabled) => {
+                if self.vinput_sync == enabled {
+                    return false;
+                }
                 self.vinput_sync = enabled;
+                true
             }
             GuiBackendEvent::RegistrySynced => {
                 self.syncing_registry = false;
@@ -326,6 +371,7 @@ impl VremoteAppView {
                 self.profiles = profiles;
                 self.layouts = layouts;
                 self.i18n = GuiI18n::load(self.i18n.locale());
+                true
             }
         }
     }
@@ -425,10 +471,7 @@ impl VremoteAppView {
         };
 
         if ed.recording_key {
-            if ks.key == "escape" {
-                self.cancel_raw_capture();
-                cx.notify();
-            }
+            // The native capture session owns every key, including bare Escape.
             return;
         }
 
@@ -473,9 +516,15 @@ impl VremoteAppView {
         }
     }
 
+    fn active_layout(&self) -> Option<&RenderedRemoteLayout> {
+        self.layouts
+            .get(self.active_profile_id())
+            .and_then(RemoteLayout::rendered)
+    }
+
     fn render_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile_id = self.active_profile_id();
-        let layout = self.layouts.get(profile_id);
+        let layout = self.active_layout();
         let device_title: SharedString = if let Some(inst) = self.current_instance() {
             self.i18n.remote_title(&inst.profile_id).to_owned().into()
         } else if self.profiles.contains_key(profile_id) {
@@ -637,10 +686,8 @@ impl VremoteAppView {
                     }
                     let nx = (f32::from(evt.position.x) - f32::from(b.origin.x)) / w;
                     let ny = (f32::from(evt.position.y) - f32::from(b.origin.y)) / h;
-                    let profile_id = this.active_profile_id().to_owned();
                     if let Some(hit) = this
-                        .layouts
-                        .get(&profile_id)
+                        .active_layout()
                         .and_then(|l| l.hit_test(nx, ny))
                         .map(str::to_owned)
                     {
@@ -783,7 +830,14 @@ impl VremoteAppView {
                     )
                     .child(self.render_gestures_group(profile, cx)),
             )
-            .child(self.render_footer_bar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(self.render_footer_bar(cx))
+                    .child(self.render_service_bar(cx)),
+            )
     }
 
     fn render_gestures_group(
@@ -976,7 +1030,7 @@ impl VremoteAppView {
                                 let act = BindingEditorState::mic_action(gesture, ed.mic_choice);
                                 this.apply_binding(gesture, act);
                             } else if mode == EditorMode::Key {
-                                this.begin_raw_capture();
+                                this.begin_raw_capture(cx);
                             }
                             cx.notify();
                         }
@@ -1012,7 +1066,7 @@ impl VremoteAppView {
             .text_color(rgb(0x00ee_f1f6))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
-                this.begin_raw_capture();
+                this.begin_raw_capture(cx);
                 cx.notify();
             }))
             .child(label)
@@ -1061,10 +1115,15 @@ impl VremoteAppView {
             keys_row = keys_row.child(div().text_sm().text_color(rgb(0x008a_94a6)).child("+ …"));
         }
 
-        let raw_line = editor.pending_mods.join(" + ");
+        let caption = if editor.pending_mods.is_empty() {
+            self.i18n.t("editor.capture_badge").to_owned()
+        } else {
+            editor.pending_mods.join(" + ")
+        };
 
         div()
             .id("capture-modal-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x080a_0ea8))
@@ -1077,6 +1136,8 @@ impl VremoteAppView {
             }))
             .child(
                 div()
+                    .id("capture-modal-card")
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .w(px(340.0))
                     .px(px(24.0))
                     .py(px(22.0))
@@ -1088,25 +1149,24 @@ impl VremoteAppView {
                     .flex_col()
                     .items_center()
                     .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x0038_bdf8))
-                            .child(self.i18n.t("editor.capture_badge").to_owned()),
-                    )
+                    .child(div().text_xs().text_color(rgb(0x0038_bdf8)).child(caption))
                     .child(keys_row)
                     .child(
                         div()
-                            .min_h(px(16.0))
-                            .text_xs()
-                            .text_color(rgb(0x008a_94a6))
-                            .child(raw_line),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x005e_6778))
-                            .child(self.i18n.t("editor.capture_hint").to_owned()),
+                            .id("cancel-capture")
+                            .px(px(18.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0xffff_ff12))
+                            .hover(|style| style.bg(rgba(0xffff_ff20)))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cancel_raw_capture();
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t("editor.cancel").to_owned()),
                     ),
             )
     }
@@ -1232,29 +1292,88 @@ impl VremoteAppView {
                         cx.notify();
                     }))
                     .child(self.i18n.t("footer.vinput_sync").to_owned())
-                    .child(
-                        div()
-                            .w(px(36.0))
-                            .h(px(20.0))
-                            .rounded_full()
-                            .bg(if self.vinput_sync {
-                                rgb(0x0038_bdf8)
-                            } else {
-                                rgba(0xffff_ff24)
-                            })
-                            .p(px(2.0))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .ml(if self.vinput_sync { px(16.0) } else { px(0.0) })
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .rounded_full()
-                                    .bg(rgb(0x00ff_ffff)),
-                            ),
-                    ),
+                    .child(toggle_switch(self.vinput_sync)),
             )
+    }
+
+    fn request_service(&mut self, action: ServiceAction, cx: &mut Context<Self>) {
+        if self.service_status.is_some() {
+            self.service_status =
+                (!self.bridge.service(action)).then_some(ServiceStatus::Unavailable);
+            cx.notify();
+        }
+    }
+
+    fn render_service_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .min_h(px(32.0))
+            .text_xs()
+            .text_color(rgb(0x00a6_b0c1));
+        let Some(status) = self.service_status else {
+            return row.child(self.i18n.t("service.pending").to_owned());
+        };
+        let label = match status {
+            ServiceStatus::Ready { failed: true, .. } => "service.failed",
+            ServiceStatus::Ready { .. } if self.daemon_online => "service.running",
+            ServiceStatus::Ready { .. } => "service.offline",
+            ServiceStatus::Missing => "service.missing",
+            ServiceStatus::Masked => "service.masked",
+            ServiceStatus::Unavailable => "service.unavailable",
+        };
+        let mut details = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(self.i18n.t(label).to_owned());
+        if let ServiceStatus::Ready { enabled, .. } = status {
+            if !self.daemon_online {
+                details =
+                    details.child(self.service_button("service.start", ServiceAction::Start, cx));
+            }
+            row = row.child(details).child(
+                div()
+                    .id("autostart-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .py(px(6.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_service(ServiceAction::Autostart(!enabled), cx);
+                    }))
+                    .child(self.i18n.t("service.autostart").to_owned())
+                    .child(toggle_switch(enabled)),
+            );
+        } else {
+            row = row.child(details).child(self.service_button(
+                "service.retry",
+                ServiceAction::Check,
+                cx,
+            ));
+        }
+        row
+    }
+
+    fn service_button(
+        &self,
+        label: &'static str,
+        action: ServiceAction,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(label)
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(rgba(0x38bd_f81a))
+            .text_color(rgb(0x007d_d3fc))
+            .hover(|style| style.bg(rgba(0x38bd_f830)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.request_service(action, cx)))
+            .child(self.i18n.t(label).to_owned())
     }
 
     fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1488,6 +1607,29 @@ impl VremoteAppView {
     }
 }
 
+fn toggle_switch(enabled: bool) -> impl IntoElement {
+    div()
+        .w(px(36.0))
+        .h(px(20.0))
+        .rounded_full()
+        .bg(if enabled {
+            rgb(0x0038_bdf8)
+        } else {
+            rgba(0xffff_ff24)
+        })
+        .p(px(2.0))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .ml(if enabled { px(16.0) } else { px(0.0) })
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded_full()
+                .bg(rgb(0x00ff_ffff)),
+        )
+}
+
 impl Render for VremoteAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div()
@@ -1511,10 +1653,8 @@ impl Render for VremoteAppView {
     }
 }
 
-fn load_cached_profiles_and_layouts() -> (
-    BTreeMap<String, Profile>,
-    BTreeMap<String, RenderedRemoteLayout>,
-) {
+fn load_cached_profiles_and_layouts() -> (BTreeMap<String, Profile>, BTreeMap<String, RemoteLayout>)
+{
     let mut profiles = BTreeMap::new();
     let mut layouts = BTreeMap::new();
 
@@ -1535,8 +1675,8 @@ fn load_cached_profiles_and_layouts() -> (
                 && let Ok(profile) = Profile::from_toml_str(&text)
             {
                 let id = profile.meta.id.clone();
-                if let Some(rendered) = load_remote_layout(&svg_path) {
-                    layouts.insert(id.clone(), rendered);
+                if let Some(layout) = RemoteLayout::load(&svg_path) {
+                    layouts.insert(id.clone(), layout);
                 }
                 profiles.insert(id, profile);
             }
@@ -1544,6 +1684,23 @@ fn load_cached_profiles_and_layouts() -> (
     }
 
     (profiles, layouts)
+}
+
+const METER_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
+
+fn should_redraw_meter(
+    active_changed: bool,
+    active: bool,
+    value_changed: bool,
+    since_last: Option<Duration>,
+) -> bool {
+    if active_changed {
+        return true;
+    }
+    if !active || !value_changed {
+        return false;
+    }
+    since_last.is_none_or(|elapsed| elapsed >= METER_REDRAW_INTERVAL)
 }
 
 fn main() {
@@ -1565,4 +1722,40 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_redraw_skips_unchanged_or_close_levels_but_always_reports_state_changes() {
+        assert!(!should_redraw_meter(false, true, false, None));
+        assert!(!should_redraw_meter(false, false, true, None));
+        assert!(should_redraw_meter(
+            true,
+            true,
+            false,
+            Some(Duration::from_millis(1))
+        ));
+        assert!(should_redraw_meter(
+            true,
+            false,
+            true,
+            Some(Duration::from_millis(1))
+        ));
+        assert!(should_redraw_meter(false, true, true, None));
+        assert!(!should_redraw_meter(
+            false,
+            true,
+            true,
+            Some(Duration::from_millis(20))
+        ));
+        assert!(should_redraw_meter(
+            false,
+            true,
+            true,
+            Some(Duration::from_millis(50))
+        ));
+    }
 }

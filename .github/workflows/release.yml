@@ -163,9 +163,9 @@ jobs:
           version="${{ needs.prepare.outputs.version }}"
           stage="vremote-${version}-linux-${{ matrix.arch }}"
           mkdir -p "${stage}/bin" "${stage}/share/systemd/user" "${stage}/share/applications" dist
-          install -m755 target/release/vremote "${stage}/bin/"
-          install -m755 target/release/vremote-daemon "${stage}/bin/"
-          install -m755 target/release/vremote-gui "${stage}/bin/"
+          install -s -m755 target/release/vremote "${stage}/bin/"
+          install -s -m755 target/release/vremote-daemon "${stage}/bin/"
+          install -s -m755 target/release/vremote-gui "${stage}/bin/"
           install -m644 data/vremote-daemon.service "${stage}/share/systemd/user/"
           install -m644 data/vremote-gui.desktop "${stage}/share/applications/"
           cp -R data/icons "${stage}/share/"
@@ -222,9 +222,9 @@ jobs:
             "${pkg_dir}/usr/share/applications" \
             dist
 
-          install -m755 target/release/vremote "${pkg_dir}/usr/bin/"
-          install -m755 target/release/vremote-daemon "${pkg_dir}/usr/bin/"
-          install -m755 target/release/vremote-gui "${pkg_dir}/usr/bin/"
+          install -s -m755 target/release/vremote "${pkg_dir}/usr/bin/"
+          install -s -m755 target/release/vremote-daemon "${pkg_dir}/usr/bin/"
+          install -s -m755 target/release/vremote-gui "${pkg_dir}/usr/bin/"
           install -m644 data/vremote-daemon.service "${pkg_dir}/usr/lib/systemd/user/"
           install -m644 data/vremote-gui.desktop "${pkg_dir}/usr/share/applications/"
           cp -R data/icons "${pkg_dir}/usr/share/"
@@ -353,6 +353,10 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Keep debug packages in workflow artifacts only
+        working-directory: release-assets
+        run: rm -f -- vremote-debuginfo-*.rpm vremote-debugsource-*.rpm vremote-debug-*.pkg.tar.zst
 
       - name: Generate SHA256SUMS
         working-directory: release-assets

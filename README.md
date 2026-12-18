@@ -90,15 +90,9 @@ mise exec -- cargo build --release --workspace
    sudo vremote udev install
    ```
 
-3. **Start the background daemon** (or enable via systemd user service):
-   ```bash
-   systemctl --user enable --now vremote-daemon.service
-   ```
+3. **Open the configurator** (`vremote-gui`) and turn on **Start service at login** in the lower right. This starts the daemon now and at future desktop logins. Turning it off keeps the current session running. For one session, click **Start now**. These controls require the installed systemd user service. The equivalent command to enable it is `systemctl --user enable --now vremote-daemon.service`.
 
-4. **Launch the visual configurator**:
-   ```bash
-   vremote-gui
-   ```
+4. **Record a key** by pressing it, including Esc alone or as part of a shortcut. Click **Cancel** or outside the dialog to keep the previous binding.
 
 ## CLI Reference
 

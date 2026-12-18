@@ -90,15 +90,9 @@ mise exec -- cargo build --release --workspace
    sudo vremote udev install
    ```
 
-3. **启动后台服务**（或启用 systemd 用户级开机自启）：
-   ```bash
-   systemctl --user enable --now vremote-daemon.service
-   ```
+3. **打开图形配置器**（`vremote-gui`），在右下角开启「登录时启动后台服务」。服务会立即启动，并在以后的桌面登录时自动启动。关闭自启会保留当前会话。只想本次使用时，点击「立即启动」。这些操作需要已安装的 systemd 用户服务，命令行开启方式为 `systemctl --user enable --now vremote-daemon.service`。
 
-4. **打开图形配置器**：
-   ```bash
-   vremote-gui
-   ```
+4. **录制按键**时可以直接按 Esc，也可以录制含 Esc 的组合键。点击「取消录制」或弹窗外的空白区域可保留原绑定。
 
 ## CLI 常用命令
 

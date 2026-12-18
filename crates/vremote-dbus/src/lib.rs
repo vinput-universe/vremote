@@ -127,7 +127,7 @@ pub trait VremoteDaemon {
     #[zbus(signal)]
     fn button_event(&self, event: ButtonEventPayload) -> zbus::Result<()>;
 
-    /// Emitted at ~30 Hz during voice capture (and once with `active=false` on stop).
+    /// Emitted at ~15 Hz during voice capture (and once with `active=false` on stop).
     #[zbus(signal)]
     fn audio_level(&self, instance_id: String, active: bool, rms_db: f64) -> zbus::Result<()>;
 

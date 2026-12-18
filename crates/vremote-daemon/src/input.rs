@@ -2,6 +2,7 @@
 //! and action dispatch (`uinput` virtual keyboard, `vinput` CLI, `shell`).
 
 use std::collections::{HashMap, HashSet};
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, InputEvent, KeyCode};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::inotify;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
@@ -21,7 +24,95 @@ use vremote_dbus::ButtonEventPayload;
 
 use crate::state::DaemonState;
 
-/// Periodically scan `/dev/input/event*` for matching remotes and spawn per-node workers.
+const RESCAN_AFTER_NOTIFY: Duration = Duration::from_secs(30);
+const RESCAN_FALLBACK: Duration = Duration::from_secs(2);
+
+/// Watch `/dev/input` for node creation, removal, and permission changes without
+/// polling every two seconds. A slow periodic rescan covers missed or unavailable
+/// notifications.
+fn spawn_evdev_watcher(wake_tx: &tokio::sync::mpsc::UnboundedSender<()>) -> bool {
+    let Ok(inotify_fd) =
+        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
+    else {
+        return false;
+    };
+    let mask = inotify::WatchFlags::CREATE
+        | inotify::WatchFlags::DELETE
+        | inotify::WatchFlags::ATTRIB
+        | inotify::WatchFlags::MOVED_FROM
+        | inotify::WatchFlags::MOVED_TO
+        | inotify::WatchFlags::DELETE_SELF
+        | inotify::WatchFlags::MOVE_SELF;
+    if inotify::add_watch(&inotify_fd, "/dev/input", mask).is_err() {
+        return false;
+    }
+    // Close the race between the initial scan and installing the watch.
+    let tx = wake_tx.clone();
+    let _ = tx.send(());
+    std::thread::Builder::new()
+        .name("vremote-evdev-watch".into())
+        .spawn(move || watch_evdev_dir(&inotify_fd, &tx))
+        .is_ok()
+}
+
+fn watch_evdev_dir(
+    inotify_fd: &std::os::fd::OwnedFd,
+    wake_tx: &tokio::sync::mpsc::UnboundedSender<()>,
+) {
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    loop {
+        let mut fds = [PollFd::new(inotify_fd, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {
+                if wake_tx.is_closed() {
+                    return;
+                }
+            }
+            Ok(_) => {
+                let relevant = drain_inotify_events(inotify_fd, &mut buf);
+                match relevant {
+                    Ok(true) => {
+                        if wake_tx.send(()).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(()) => return,
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn drain_inotify_events(
+    inotify_fd: &std::os::fd::OwnedFd,
+    buf: &mut [MaybeUninit<u8>],
+) -> Result<bool, ()> {
+    let mut reader = inotify::Reader::new(inotify_fd, buf);
+    let mut relevant = false;
+    loop {
+        match reader.next() {
+            Ok(event) => {
+                if event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW)
+                    || event
+                        .file_name()
+                        .is_some_and(|name| name.to_bytes().starts_with(b"event"))
+                {
+                    relevant = true;
+                }
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(relevant),
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+/// Scan `/dev/input/event*` for matching remotes and spawn per-node workers.
 pub async fn run_input_manager(
     profiles: Arc<Vec<Profile>>,
     daemon_state: Arc<DaemonState>,
@@ -37,8 +128,13 @@ pub async fn run_input_manager(
 
     let active_paths = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
     let mut permission_warned = false;
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let mut watched = spawn_evdev_watcher(&wake_tx);
 
     loop {
+        if !watched {
+            watched = spawn_evdev_watcher(&wake_tx);
+        }
         scan_evdev_nodes(
             &profiles,
             &active_paths,
@@ -46,16 +142,31 @@ pub async fn run_input_manager(
             &daemon_state,
             &shutdown_rx,
             &mut permission_warned,
+            &wake_tx,
         )
         .await;
 
+        let rescan_interval = if watched {
+            RESCAN_AFTER_NOTIFY
+        } else {
+            RESCAN_FALLBACK
+        };
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
             }
-            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            () = async {
+                if watched {
+                    if wake_rx.recv().await.is_none() {
+                        tokio::time::sleep(rescan_interval).await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            () = tokio::time::sleep(rescan_interval) => {}
         }
     }
 
@@ -69,6 +180,7 @@ async fn scan_evdev_nodes(
     daemon_state: &Arc<DaemonState>,
     shutdown_rx: &watch::Receiver<bool>,
     permission_warned: &mut bool,
+    wake_tx: &tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let Ok(entries) = std::fs::read_dir("/dev/input") else {
         return;
@@ -109,6 +221,7 @@ async fn scan_evdev_nodes(
         let uinput_clone = uinput.map(Arc::clone);
         let daemon_state_clone = Arc::clone(daemon_state);
         let shutdown_clone = shutdown_rx.clone();
+        let wake_clone = wake_tx.clone();
 
         tokio::spawn(async move {
             run_evdev_device(
@@ -122,6 +235,7 @@ async fn scan_evdev_nodes(
             )
             .await;
             active_paths_clone.lock().await.remove(&path);
+            let _ = wake_clone.send(());
         });
     }
 }
@@ -441,4 +555,28 @@ fn create_virtual_keyboard() -> std::io::Result<VirtualDevice> {
         .name("vremote Virtual Keyboard")
         .with_keys(&keys)?
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inotify_filters_irrelevant_dev_input_names() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("vremote-inotify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let inotify_fd =
+                inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+            inotify::add_watch(&inotify_fd, &dir, inotify::WatchFlags::CREATE)?;
+            let mut buf = [MaybeUninit::uninit(); 1024];
+            std::fs::write(dir.join("mouse0"), b"x")?;
+            assert_eq!(drain_inotify_events(&inotify_fd, &mut buf), Ok(false));
+            std::fs::write(dir.join("event7"), b"x")?;
+            assert_eq!(drain_inotify_events(&inotify_fd, &mut buf), Ok(true));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
 }

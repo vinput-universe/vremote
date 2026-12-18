@@ -359,6 +359,7 @@ struct AtvvSessionState {
     mic_active: bool,
     decoder: ImaAdpcmDecoder,
     rx_accum: Vec<u8>,
+    frame_buf: Vec<u8>,
     pcm_buf: Vec<i16>,
     upsample_buf: Vec<i16>,
     pcm_bytes: Vec<u8>,
@@ -413,6 +414,7 @@ async fn run_atvv_session(
         mic_active: false,
         decoder: ImaAdpcmDecoder::new(),
         rx_accum: Vec::with_capacity(256),
+        frame_buf: Vec::with_capacity(256),
         pcm_buf: Vec::with_capacity(512),
         upsample_buf: Vec::with_capacity(512),
         pcm_bytes: Vec::with_capacity(1024),
@@ -654,10 +656,20 @@ fn handle_rx_packet(
 
     state.rx_accum.extend_from_slice(pkt);
     let frame_len = state.bytes_per_frame;
+    let mut consumed = 0;
 
-    while state.rx_accum.len() >= frame_len {
-        let frame_bytes: Vec<u8> = state.rx_accum.drain(..frame_len).collect();
-        decode_and_push_frame(&frame_bytes, instance_id, profile, mic, daemon_state, state);
+    while state.rx_accum.len() - consumed >= frame_len {
+        let mut frame = std::mem::take(&mut state.frame_buf);
+        frame.clear();
+        frame.extend_from_slice(&state.rx_accum[consumed..consumed + frame_len]);
+        consumed += frame_len;
+        decode_and_push_frame(&frame, instance_id, profile, mic, daemon_state, state);
+        state.frame_buf = frame;
+    }
+    if consumed == state.rx_accum.len() {
+        state.rx_accum.clear();
+    } else if consumed > 0 {
+        state.rx_accum.drain(..consumed);
     }
 }
 
@@ -709,12 +721,16 @@ fn decode_and_push_frame(
     }
     state.frame_count += 1;
 
-    let level_db = rms_db(out_samples);
-    if state.frame_count % 2 == 1 {
+    // The meter is a visual indicator; ~15 Hz is smooth while avoiding a full
+    // D-Bus delivery and GUI repaint for every other decoded frame.
+    let emit_level = state.frame_count % 4 == 1;
+    let log_frame = state.frame_count == 1 || state.frame_count.is_multiple_of(15);
+    let level_db = (emit_level || log_frame).then(|| rms_db(out_samples));
+    if emit_level && let Some(level_db) = level_db {
         daemon_state.emit_audio_level(instance_id, true, level_db);
     }
 
-    if state.frame_count == 1 || state.frame_count.is_multiple_of(15) {
+    if log_frame && let Some(level_db) = level_db {
         info!(
             instance = %instance_id,
             seq,

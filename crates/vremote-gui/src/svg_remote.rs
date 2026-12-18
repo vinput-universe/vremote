@@ -1,6 +1,7 @@
 //! `usvg` + `resvg` loader that rasterizes `layout.svg` into a `HiDPI` `gpui::RenderImage`
 //! and pre-renders exact vector silhouettes + pixel-accurate hit masks for every `btn-<id>`.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use image::{Frame, RgbaImage};
 use resvg::tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, Pixmap, Stroke, Transform,
 };
-use resvg::usvg::{Node, Options, Resolvers, Tree};
+use resvg::usvg::{Node, Options, Tree};
 use smallvec::smallvec;
 
 const RENDER_SCALE: f32 = 2.0;
@@ -104,17 +105,34 @@ impl RenderedRemoteLayout {
     }
 }
 
-/// Load and rasterize a `layout.svg` file at 2x scale with exact per-button vector masks.
-pub fn load_remote_layout(svg_path: &Path) -> Option<RenderedRemoteLayout> {
-    let svg_text = std::fs::read_to_string(svg_path).ok()?;
-    parse_and_render_svg(&svg_text)
+/// Keep the SVG snapshot with its profile. Only rasterize when this model is shown.
+#[derive(Debug)]
+pub struct RemoteLayout {
+    svg: String,
+    rendered: OnceCell<Option<RenderedRemoteLayout>>,
+}
+
+impl RemoteLayout {
+    pub fn load(path: &Path) -> Option<Self> {
+        Some(Self {
+            svg: std::fs::read_to_string(path).ok()?,
+            rendered: OnceCell::new(),
+        })
+    }
+
+    pub fn rendered(&self) -> Option<&RenderedRemoteLayout> {
+        self.rendered
+            .get_or_init(|| parse_and_render_svg(&self.svg))
+            .as_ref()
+    }
 }
 
 /// Parse an SVG string with `usvg`, extract `btn-*` vector silhouettes, and rasterize.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
-    let base_tree = Tree::from_str(svg_text, &Options::default(), &Resolvers::default()).ok()?;
-    let size = base_tree.size();
+    let options = Options::default();
+    let visual_tree = Tree::from_str(svg_text, &options).ok()?;
+    let size = visual_tree.size();
     let svg_w = size.width();
     let svg_h = size.height();
     if svg_w <= 0.0 || svg_h <= 0.0 {
@@ -127,14 +145,16 @@ pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
         "fill=\"transparent\"",
         "fill=\"#000000\" fill-opacity=\"0.001\"",
     );
-    let shape_tree =
-        Tree::from_str(&shape_svg, &Options::default(), &Resolvers::default()).unwrap_or(base_tree);
+    let shape_tree = Tree::from_str(&shape_svg, &options).ok();
 
     let mut buttons = BTreeMap::new();
-    collect_button_shapes(shape_tree.root(), svg_w, svg_h, &mut buttons);
+    collect_button_shapes(
+        shape_tree.as_ref().unwrap_or(&visual_tree).root(),
+        svg_w,
+        svg_h,
+        &mut buttons,
+    );
 
-    // Re-parse clean base tree for visual rendering (zero artifacts from 0.001 hit fills).
-    let visual_tree = Tree::from_str(svg_text, &Options::default(), &Resolvers::default()).ok()?;
     let px_w = (svg_w * RENDER_SCALE).ceil().max(1.0) as u32;
     let px_h = (svg_h * RENDER_SCALE).ceil().max(1.0) as u32;
     let mut pixmap = Pixmap::new(px_w, px_h)?;
@@ -204,7 +224,7 @@ fn build_button_shape(node: &Node, svg_w: f32, svg_h: f32) -> Option<RenderedBut
         return None;
     }
 
-    let bbox = node.abs_bounding_box()?;
+    let bbox = node.abs_bounding_box();
     let left = (bbox.x() - OVERLAY_PAD_SVG).max(0.0);
     let top = (bbox.y() - OVERLAY_PAD_SVG).max(0.0);
     let right = (bbox.right() + OVERLAY_PAD_SVG).min(svg_w);
@@ -334,6 +354,30 @@ fn pixmap_to_render_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rasterizes_each_layout_once_on_first_use() -> Result<(), &'static str> {
+        let layout = RemoteLayout {
+            svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle id="btn-ok" cx="5" cy="5" r="4"/></svg>"#.into(),
+            rendered: OnceCell::new(),
+        };
+        assert!(layout.rendered.get().is_none());
+        let first = layout.rendered().ok_or("missing layout")?;
+        let again = layout.rendered().ok_or("missing cached layout")?;
+        assert!(Arc::ptr_eq(&first.image, &again.image));
+        assert_eq!(again.hit_test(0.5, 0.5), Some("ok"));
+        Ok(())
+    }
+
+    #[test]
+    fn caches_invalid_layouts_until_the_registry_is_reloaded() {
+        let layout = RemoteLayout {
+            svg: "invalid".into(),
+            rendered: OnceCell::new(),
+        };
+        assert!(layout.rendered().is_none());
+        assert!(matches!(layout.rendered.get(), Some(None)));
+    }
 
     #[test]
     fn extracts_and_hit_tests_dpad_sectors_without_overlap() {

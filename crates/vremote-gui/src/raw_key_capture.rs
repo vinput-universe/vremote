@@ -9,11 +9,12 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use evdev::KeyCode;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use tokio::sync::mpsc;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
@@ -33,13 +34,13 @@ pub enum CaptureUpdate {
     Pending(Vec<String>),
     /// Final captured `KEY_*` sequence (combo or standalone modifier).
     Completed(Vec<String>),
-    /// Capture cancelled (`Esc`, focus lost, or user closed).
+    /// Capture cancelled by the user, loss of focus, or a backend failure.
     Cancelled,
 }
 
 /// Handle to an active background native capture session.
 pub struct CaptureSession {
-    pub rx: mpsc::Receiver<CaptureUpdate>,
+    rx: mpsc::UnboundedReceiver<CaptureUpdate>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -50,15 +51,25 @@ impl std::fmt::Debug for CaptureSession {
 }
 
 impl CaptureSession {
+    pub async fn next_update(&mut self) -> CaptureUpdate {
+        self.rx.recv().await.unwrap_or(CaptureUpdate::Cancelled)
+    }
+
     /// Request cancellation of the active capture session.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Spawn a native Wayland or X11 raw evdev keycode capture session.
 pub fn start_raw_capture() -> CaptureSession {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = Arc::clone(&cancel);
 
@@ -93,12 +104,6 @@ impl RawKeyStateMachine {
             return None;
         }
         if pressed {
-            if evdev_code == KeyCode::KEY_ESC.0
-                && self.held_mods.is_empty()
-                && self.peak_mods.is_empty()
-            {
-                return Some(CaptureUpdate::Cancelled);
-            }
             if is_modifier_code(evdev_code) {
                 if !self.held_mods.contains(&evdev_code) {
                     self.held_mods.push(evdev_code);
@@ -162,10 +167,10 @@ struct WaylandCaptureState {
     focused_once: bool,
     done: bool,
     fsm: RawKeyStateMachine,
-    tx: mpsc::Sender<CaptureUpdate>,
+    tx: mpsc::UnboundedSender<CaptureUpdate>,
 }
 
-fn capture_wayland(tx: &mpsc::Sender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -> bool {
+fn capture_wayland(tx: &mpsc::UnboundedSender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -> bool {
     let Ok(conn) = Connection::connect_to_env() else {
         return false;
     };
@@ -240,9 +245,28 @@ fn capture_wayland(tx: &mpsc::Sender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -
     state.surface = Some(surface);
     state.buffer = Some(buffer);
 
+    // An idle, exclusive keyboard grab must also end on a mouse-only cancellation.
     while !state.done && !cancel.load(Ordering::Relaxed) {
-        if event_queue.blocking_dispatch(&mut state).is_err() {
+        if event_queue.dispatch_pending(&mut state).is_err() || state.done || conn.flush().is_err()
+        {
             break;
+        }
+        let Some(guard) = conn.prepare_read() else {
+            continue;
+        };
+        let mut fds = [PollFd::new(&conn, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => {
+                if guard.read().is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
 
@@ -457,7 +481,7 @@ wayland_client::delegate_noop!(WaylandCaptureState: ignore zwlr_layer_shell_v1::
 // X11 backend (`KeyPress`/`KeyRelease` detail = Linux evdev code + 8)
 // ---------------------------------------------------------------------------
 
-fn capture_x11(tx: &mpsc::Sender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -> bool {
+fn capture_x11(tx: &mpsc::UnboundedSender<CaptureUpdate>, cancel: &Arc<AtomicBool>) -> bool {
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
         return false;
     };
@@ -569,11 +593,46 @@ mod tests {
     }
 
     #[test]
-    fn bare_escape_cancels_capture() {
+    fn escape_is_recordable_alone_and_with_modifiers() {
         let mut fsm = RawKeyStateMachine::default();
         assert_eq!(
             fsm.on_key(KeyCode::KEY_ESC.0, true),
-            Some(CaptureUpdate::Cancelled)
+            Some(CaptureUpdate::Completed(vec!["KEY_ESC".into()]))
         );
+        assert_eq!(fsm.on_key(KeyCode::KEY_ESC.0, false), None);
+        let _ = fsm.on_key(KeyCode::KEY_LEFTCTRL.0, true);
+        assert_eq!(
+            fsm.on_key(KeyCode::KEY_ESC.0, true),
+            Some(CaptureUpdate::Completed(vec![
+                "KEY_LEFTCTRL".into(),
+                "KEY_ESC".into()
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_reports_pending_keys_then_cancels_if_the_worker_exits() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut session = CaptureSession {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let pending = CaptureUpdate::Pending(vec!["KEY_LEFTCTRL".into()]);
+        assert!(tx.send(pending.clone()).is_ok());
+        drop(tx);
+
+        assert_eq!(session.next_update().await, pending);
+        assert_eq!(session.next_update().await, CaptureUpdate::Cancelled);
+    }
+
+    #[test]
+    fn dropping_capture_requests_keyboard_release() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        drop(CaptureSession {
+            rx,
+            cancel: Arc::clone(&cancel),
+        });
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }

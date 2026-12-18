@@ -1,15 +1,16 @@
 //! Background Tokio thread bridging `org.vremote.Daemon` Session D-Bus events
 //! and commands with the GPUI main thread.
 
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::mpsc;
 use vremote_core::profile::{Action, Binding, GestureKind};
 use vremote_dbus::{ButtonEventPayload, DaemonStatus, RemoteInstanceInfo, VremoteDaemonProxy};
 use zbus::Connection;
+
+use crate::service::{ServiceAction, ServiceStatus};
 
 /// Events pushed from D-Bus to the GPUI view.
 #[derive(Debug, Clone)]
@@ -22,6 +23,7 @@ pub enum GuiBackendEvent {
         instance_id: String,
         bindings: Vec<Binding>,
     },
+    Service(ServiceStatus),
     Disconnected,
     InstanceChanged(RemoteInstanceInfo),
     ButtonEvent(ButtonEventPayload),
@@ -57,10 +59,10 @@ pub enum GuiCommand {
     SyncRegistry,
 }
 
-/// Handle held by the GPUI root view to poll backend events and dispatch commands.
+/// Handle held by the GPUI root view to dispatch commands.
 pub struct DbusBridge {
-    pub events_rx: mpsc::Receiver<GuiBackendEvent>,
-    cmd_tx: tokio_mpsc::UnboundedSender<GuiCommand>,
+    cmd_tx: mpsc::UnboundedSender<GuiCommand>,
+    service_tx: mpsc::UnboundedSender<ServiceAction>,
 }
 
 impl std::fmt::Debug for DbusBridge {
@@ -71,9 +73,10 @@ impl std::fmt::Debug for DbusBridge {
 
 impl DbusBridge {
     /// Spawn the background D-Bus Tokio runtime thread.
-    pub fn spawn() -> Self {
-        let (events_tx, events_rx) = mpsc::channel();
-        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+    pub fn spawn() -> (Self, mpsc::UnboundedReceiver<GuiBackendEvent>) {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (service_tx, mut service_rx) = mpsc::unbounded_channel();
 
         let _ = thread::Builder::new()
             .name("vremote-gui-dbus".into())
@@ -82,11 +85,25 @@ impl DbusBridge {
                     .enable_all()
                     .build()
                 {
+                    // Service controls must work even before the daemon owns its bus name.
+                    let tx = events_tx.clone();
+                    rt.spawn(async move {
+                        while let Some(action) = service_rx.recv().await {
+                            let status = crate::service::execute(action).await;
+                            if tx.send(GuiBackendEvent::Service(status)).is_err() {
+                                break;
+                            }
+                        }
+                    });
                     rt.block_on(run_dbus_loop(events_tx, cmd_rx));
                 }
             });
 
-        Self { events_rx, cmd_tx }
+        (Self { cmd_tx, service_tx }, events_rx)
+    }
+
+    pub fn service(&self, action: ServiceAction) -> bool {
+        self.service_tx.send(action).is_ok()
     }
 
     /// Send an asynchronous command to `vremote-daemon`.
@@ -96,8 +113,8 @@ impl DbusBridge {
 }
 
 async fn run_dbus_loop(
-    events_tx: mpsc::Sender<GuiBackendEvent>,
-    mut cmd_rx: tokio_mpsc::UnboundedReceiver<GuiCommand>,
+    events_tx: mpsc::UnboundedSender<GuiBackendEvent>,
+    mut cmd_rx: mpsc::UnboundedReceiver<GuiCommand>,
 ) {
     loop {
         if let Ok(conn) = Connection::session().await
@@ -119,13 +136,12 @@ async fn run_dbus_loop(
                 }
             }
             pump_connected_session(&proxy, &events_tx, &mut cmd_rx).await;
-            let _ = events_tx.send(GuiBackendEvent::Disconnected);
-        } else {
+            // The view starts offline. Only report losing an established session.
             let _ = events_tx.send(GuiBackendEvent::Disconnected);
         }
 
         tokio::select! {
-            _ = cmd_rx.recv() => {}
+            cmd = cmd_rx.recv() => { if cmd.is_none() {return;} }
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
@@ -133,9 +149,12 @@ async fn run_dbus_loop(
 
 async fn pump_connected_session(
     proxy: &VremoteDaemonProxy<'_>,
-    events_tx: &mpsc::Sender<GuiBackendEvent>,
-    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<GuiCommand>,
+    events_tx: &mpsc::UnboundedSender<GuiBackendEvent>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<GuiCommand>,
 ) {
+    let Ok(mut owner_stream) = proxy.inner().receive_owner_changed().await else {
+        return;
+    };
     let Ok(mut inst_stream) = proxy.receive_instance_changed().await else {
         return;
     };
@@ -151,6 +170,7 @@ async fn pump_connected_session(
 
     loop {
         tokio::select! {
+            _ = owner_stream.next() => return,
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { return };
                 execute_gui_command(proxy, events_tx, cmd).await;
@@ -188,7 +208,7 @@ async fn pump_connected_session(
 
 async fn execute_gui_command(
     proxy: &VremoteDaemonProxy<'_>,
-    events_tx: &mpsc::Sender<GuiBackendEvent>,
+    events_tx: &mpsc::UnboundedSender<GuiBackendEvent>,
     cmd: GuiCommand,
 ) {
     match cmd {
