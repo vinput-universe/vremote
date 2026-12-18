@@ -2,7 +2,9 @@
 //! and action dispatch (`uinput` virtual keyboard, `vinput` CLI, `shell`).
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, InputEvent, KeyCode};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::inotify;
+use tokio::io::unix::AsyncFd;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
@@ -22,20 +24,17 @@ use vremote_core::profile::{
 };
 use vremote_dbus::ButtonEventPayload;
 
+use crate::async_fd::register_readable;
 use crate::state::DaemonState;
 
-const RESCAN_AFTER_NOTIFY: Duration = Duration::from_secs(30);
-const RESCAN_FALLBACK: Duration = Duration::from_secs(2);
+const INPUT_DIR: &str = "/dev/input";
+const WATCH_RETRY_MIN: Duration = Duration::from_millis(200);
+const WATCH_RETRY_MAX: Duration = Duration::from_secs(5);
 
-/// Watch `/dev/input` for node creation, removal, and permission changes without
-/// polling every two seconds. A slow periodic rescan covers missed or unavailable
-/// notifications.
-fn spawn_evdev_watcher(wake_tx: &tokio::sync::mpsc::UnboundedSender<()>) -> bool {
-    let Ok(inotify_fd) =
-        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
-    else {
-        return false;
-    };
+type InputWatcher = AsyncFd<OwnedFd>;
+
+fn create_input_watcher() -> io::Result<InputWatcher> {
+    let inotify_fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
     let mask = inotify::WatchFlags::CREATE
         | inotify::WatchFlags::DELETE
         | inotify::WatchFlags::ATTRIB
@@ -43,74 +42,81 @@ fn spawn_evdev_watcher(wake_tx: &tokio::sync::mpsc::UnboundedSender<()>) -> bool
         | inotify::WatchFlags::MOVED_TO
         | inotify::WatchFlags::DELETE_SELF
         | inotify::WatchFlags::MOVE_SELF;
-    if inotify::add_watch(&inotify_fd, "/dev/input", mask).is_err() {
-        return false;
-    }
-    // Close the race between the initial scan and installing the watch.
-    let tx = wake_tx.clone();
-    let _ = tx.send(());
-    std::thread::Builder::new()
-        .name("vremote-evdev-watch".into())
-        .spawn(move || watch_evdev_dir(&inotify_fd, &tx))
-        .is_ok()
+    inotify::add_watch(&inotify_fd, INPUT_DIR, mask)?;
+    register_readable(inotify_fd)
 }
 
-fn watch_evdev_dir(
-    inotify_fd: &std::os::fd::OwnedFd,
-    wake_tx: &tokio::sync::mpsc::UnboundedSender<()>,
-) {
+async fn next_input_change(watcher: &InputWatcher) -> io::Result<()> {
     let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut relevant = false;
     loop {
-        let mut fds = [PollFd::new(inotify_fd, PollFlags::IN)];
-        // The timeout only re-checks for shutdown; using a short one here would
-        // add an idle wakeup every second for the lifetime of the daemon.
-        let timeout = Timespec {
-            tv_sec: 60,
-            tv_nsec: 0,
-        };
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => {
-                if wake_tx.is_closed() {
-                    return;
+        let mut guard = watcher.readable().await?;
+        match guard.try_io(|inner| drain_inotify_events(inner.get_ref(), &mut buf, &mut relevant)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_would_block) => {
+                if relevant {
+                    return Ok(());
                 }
             }
-            Ok(_) => {
-                let relevant = drain_inotify_events(inotify_fd, &mut buf);
-                match relevant {
-                    Ok(true) => {
-                        if wake_tx.send(()).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(()) => return,
-                }
-            }
-            Err(_) => return,
         }
     }
 }
 
 fn drain_inotify_events(
-    inotify_fd: &std::os::fd::OwnedFd,
+    inotify_fd: &OwnedFd,
     buf: &mut [MaybeUninit<u8>],
-) -> Result<bool, ()> {
+    relevant: &mut bool,
+) -> io::Result<()> {
     let mut reader = inotify::Reader::new(inotify_fd, buf);
-    let mut relevant = false;
     loop {
         match reader.next() {
             Ok(event) => {
-                if event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW)
+                let flags = event.events();
+                if flags.intersects(
+                    inotify::ReadFlags::IGNORED
+                        | inotify::ReadFlags::UNMOUNT
+                        | inotify::ReadFlags::DELETE_SELF
+                        | inotify::ReadFlags::MOVE_SELF,
+                ) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                if flags.contains(inotify::ReadFlags::QUEUE_OVERFLOW)
                     || event
                         .file_name()
                         .is_some_and(|name| name.to_bytes().starts_with(b"event"))
                 {
-                    relevant = true;
+                    *relevant = true;
                 }
             }
-            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(relevant),
-            Err(_) => return Err(()),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Err(err) => return Err(err.into()),
         }
+    }
+}
+
+async fn wait_for_input_watcher(
+    wake_rx: &mut tokio::sync::mpsc::Receiver<()>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<InputWatcher> {
+    let mut retry_delay = WATCH_RETRY_MIN;
+    loop {
+        match create_input_watcher() {
+            Ok(watcher) => return Some(watcher),
+            Err(err) => debug!(error = %err, "evdev watcher unavailable; retrying"),
+        }
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return None;
+                }
+            }
+            () = tokio::time::sleep(retry_delay) => {}
+            _ = wake_rx.recv() => {}
+        }
+        retry_delay = retry_delay.saturating_mul(2).min(WATCH_RETRY_MAX);
     }
 }
 
@@ -130,45 +136,65 @@ pub async fn run_input_manager(
 
     let active_paths = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
     let mut permission_warned = false;
-    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let mut watched = spawn_evdev_watcher(&wake_tx);
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let mut watcher: Option<InputWatcher> = None;
 
     loop {
-        if !watched {
-            watched = spawn_evdev_watcher(&wake_tx);
+        if watcher.is_none() {
+            let Some(created) = wait_for_input_watcher(&mut wake_rx, &mut shutdown_rx).await else {
+                break;
+            };
+            watcher = Some(created);
+            scan_evdev_nodes(
+                &profiles,
+                &active_paths,
+                uinput.as_ref(),
+                &daemon_state,
+                &shutdown_rx,
+                &mut permission_warned,
+                &wake_tx,
+            )
+            .await;
         }
-        scan_evdev_nodes(
-            &profiles,
-            &active_paths,
-            uinput.as_ref(),
-            &daemon_state,
-            &shutdown_rx,
-            &mut permission_warned,
-            &wake_tx,
-        )
-        .await;
-
-        let rescan_interval = if watched {
-            RESCAN_AFTER_NOTIFY
-        } else {
-            RESCAN_FALLBACK
+        let Some(active_watcher) = watcher.as_ref() else {
+            continue;
         };
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
-            () = async {
-                if watched {
-                    if wake_rx.recv().await.is_none() {
-                        tokio::time::sleep(rescan_interval).await;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
+            event = next_input_change(active_watcher) => match event {
+                Ok(()) => {
+                    scan_evdev_nodes(
+                        &profiles,
+                        &active_paths,
+                        uinput.as_ref(),
+                        &daemon_state,
+                        &shutdown_rx,
+                        &mut permission_warned,
+                        &wake_tx,
+                    )
+                    .await;
                 }
-            } => {}
-            () = tokio::time::sleep(rescan_interval) => {}
+                Err(err) => {
+                    debug!(error = %err, "evdev watch invalidated; re-arming");
+                    watcher = None;
+                }
+            },
+            _ = wake_rx.recv() => {
+                scan_evdev_nodes(
+                    &profiles,
+                    &active_paths,
+                    uinput.as_ref(),
+                    &daemon_state,
+                    &shutdown_rx,
+                    &mut permission_warned,
+                    &wake_tx,
+                )
+                .await;
+            }
         }
     }
 
@@ -182,9 +208,9 @@ async fn scan_evdev_nodes(
     daemon_state: &Arc<DaemonState>,
     shutdown_rx: &watch::Receiver<bool>,
     permission_warned: &mut bool,
-    wake_tx: &tokio::sync::mpsc::UnboundedSender<()>,
+    wake_tx: &tokio::sync::mpsc::Sender<()>,
 ) {
-    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+    let Ok(entries) = std::fs::read_dir(INPUT_DIR) else {
         return;
     };
 
@@ -237,7 +263,7 @@ async fn scan_evdev_nodes(
             )
             .await;
             active_paths_clone.lock().await.remove(&path);
-            let _ = wake_clone.send(());
+            let _ = wake_clone.try_send(());
         });
     }
 }
@@ -563,6 +589,16 @@ fn create_virtual_keyboard() -> std::io::Result<VirtualDevice> {
 mod tests {
     use super::*;
 
+    fn drain_batch(inotify_fd: &OwnedFd) -> io::Result<bool> {
+        let mut buf = [MaybeUninit::uninit(); 1024];
+        let mut relevant = false;
+        match drain_inotify_events(inotify_fd, &mut buf, &mut relevant) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(relevant),
+            Err(err) => Err(err),
+            Ok(()) => Err(io::Error::other("inotify drain did not reach EOF")),
+        }
+    }
+
     #[test]
     fn inotify_filters_irrelevant_dev_input_names() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("vremote-inotify-{}", std::process::id()));
@@ -571,11 +607,31 @@ mod tests {
             let inotify_fd =
                 inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
             inotify::add_watch(&inotify_fd, &dir, inotify::WatchFlags::CREATE)?;
-            let mut buf = [MaybeUninit::uninit(); 1024];
             std::fs::write(dir.join("mouse0"), b"x")?;
-            assert_eq!(drain_inotify_events(&inotify_fd, &mut buf), Ok(false));
+            assert!(!drain_batch(&inotify_fd)?);
             std::fs::write(dir.join("event7"), b"x")?;
-            assert_eq!(drain_inotify_events(&inotify_fd, &mut buf), Ok(true));
+            assert!(drain_batch(&inotify_fd)?);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn inotify_reports_watch_invalidation() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("vremote-inotify-rm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let inotify_fd =
+                inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+            inotify::add_watch(&inotify_fd, &dir, inotify::WatchFlags::DELETE_SELF)?;
+            std::fs::remove_dir_all(&dir)?;
+            let mut buf = [MaybeUninit::uninit(); 1024];
+            let mut relevant = false;
+            let Err(err) = drain_inotify_events(&inotify_fd, &mut buf, &mut relevant) else {
+                return Err("expected watch invalidation".into());
+            };
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&dir);

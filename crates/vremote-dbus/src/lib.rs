@@ -101,6 +101,7 @@ pub trait VremoteDaemon {
     fn set_vinput_sync(&self, enabled: bool) -> zbus::Result<()>;
 
     /// Register the caller's unique bus name for real-time audio level signals.
+    /// `unique_name` must be the caller's own bus name; invalid names are rejected.
     /// The daemon stops sending levels automatically when that peer disconnects.
     fn set_audio_level_listener(&self, unique_name: &str) -> zbus::Result<()>;
 

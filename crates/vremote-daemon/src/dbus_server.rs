@@ -79,9 +79,44 @@ impl VremoteDbusService {
         self.state.set_vinput_sync(enabled);
     }
 
-    fn set_audio_level_listener(&self, unique_name: &str) {
+    async fn set_audio_level_listener(
+        &self,
+        unique_name: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        let sender = header
+            .sender()
+            .ok_or_else(|| fdo::Error::Failed("missing caller".into()))?;
+        if sender.as_str() != unique_name {
+            return Err(fdo::Error::InvalidArgs("expected caller name".into()));
+        }
         info!(unique_name, "D-Bus SetAudioLevelListener");
-        self.state.add_audio_listener(unique_name);
+        let bus = fdo::DBusProxy::builder(connection)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
+        let mut changes = bus
+            .receive_name_owner_changed_with_args(&[(0, unique_name)])
+            .await?;
+        if !bus.name_has_owner(sender.clone().into()).await? {
+            return Ok(());
+        }
+        if self.state.add_audio_listener(unique_name) {
+            let state = Arc::clone(&self.state);
+            let peer = unique_name.to_owned();
+            connection
+                .executor()
+                .spawn(
+                    async move {
+                        let _ = changes.next().await;
+                        state.remove_audio_listener(&peer);
+                    },
+                    "audio-level-listener",
+                )
+                .detach();
+        }
+        Ok(())
     }
 
     fn get_instance_bindings(&self, instance_id: &str) -> fdo::Result<String> {
@@ -178,13 +213,6 @@ async fn connect_dbus(state: Arc<DaemonState>) -> Option<zbus::Connection> {
     }
 }
 
-async fn bus_owner_changes(
-    connection: &zbus::Connection,
-) -> Option<zbus::fdo::NameOwnerChangedStream> {
-    let dbus_proxy = zbus::fdo::DBusProxy::new(connection).await.ok()?;
-    dbus_proxy.receive_name_owner_changed().await.ok()
-}
-
 /// Serve `org.vremote.Daemon` on the Session D-Bus until shutdown.
 pub async fn run_dbus_server(state: Arc<DaemonState>, mut shutdown_rx: watch::Receiver<bool>) {
     let Some(connection) = connect_dbus(Arc::clone(&state)).await else {
@@ -206,29 +234,15 @@ pub async fn run_dbus_server(state: Arc<DaemonState>, mut shutdown_rx: watch::Re
         return;
     };
 
-    let Some(mut owner_stream) = bus_owner_changes(&connection).await else {
-        warn!("Failed to subscribe to session D-Bus peer changes");
-        return;
-    };
-
     let mut events_rx = state.subscribe();
-    pump_dbus_signals(
-        &state,
-        iface_ref.signal_emitter(),
-        &mut events_rx,
-        &mut owner_stream,
-        &mut shutdown_rx,
-    )
-    .await;
+    pump_dbus_signals(iface_ref.signal_emitter(), &mut events_rx, &mut shutdown_rx).await;
 
     info!("Session D-Bus server stopped");
 }
 
 async fn pump_dbus_signals(
-    state: &DaemonState,
     emitter: &SignalEmitter<'_>,
     events_rx: &mut broadcast::Receiver<DaemonEvent>,
-    owner_stream: &mut zbus::fdo::NameOwnerChangedStream,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     loop {
@@ -236,14 +250,6 @@ async fn pump_dbus_signals(
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
-                }
-            }
-            maybe_owner = owner_stream.next() => {
-                let Some(signal) = maybe_owner else { break; };
-                if let Ok(args) = signal.args()
-                    && args.new_owner.is_none()
-                {
-                    state.remove_audio_listener(args.name.as_str());
                 }
             }
             evt = events_rx.recv() => {

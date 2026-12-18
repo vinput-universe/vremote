@@ -343,13 +343,14 @@ impl DaemonState {
     }
 
     /// Register a connected peer that wants real-time audio level updates.
-    pub fn add_audio_listener(&self, unique_name: &str) {
+    /// Returns true when this peer was newly added.
+    pub fn add_audio_listener(&self, unique_name: &str) -> bool {
         if unique_name.is_empty() {
-            return;
+            return false;
         }
-        if let Ok(mut listeners) = self.audio_level_listeners.write() {
-            listeners.insert(unique_name.to_owned());
-        }
+        self.audio_level_listeners
+            .write()
+            .is_ok_and(|mut listeners| listeners.insert(unique_name.to_owned()))
     }
 
     /// Remove a peer whose bus connection closed or unregistered.
@@ -475,7 +476,9 @@ mod tests {
             Err(broadcast::error::TryRecvError::Empty)
         ));
 
-        state.add_audio_listener(":1.42");
+        assert!(state.add_audio_listener(":1.42"));
+        assert!(!state.add_audio_listener(":1.42"));
+        assert!(!state.add_audio_listener(""));
         assert!(state.has_audio_listeners());
         state.emit_audio_level(&id, true, -12.0);
         assert!(matches!(
