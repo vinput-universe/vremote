@@ -1865,7 +1865,11 @@ fn main() {
                 low_power_frame_interval: Some(Duration::from_millis(200)),
                 ..WindowOptions::default()
             },
-            |_, cx| cx.new(VremoteAppView::new),
+            |window, cx| {
+                let view = cx.new(VremoteAppView::new);
+                window.set_window_title(view.read(cx).i18n.t("app.title"));
+                view
+            },
         );
         cx.spawn(async move |_| {
             if let Err(err) = task.await {
