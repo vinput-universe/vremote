@@ -2,12 +2,14 @@
 //! and thin GATT transport driver feeding `VoiceSession` (`VoiceProtocol`).
 
 use std::collections::HashSet;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bluer::gatt::CharacteristicReader;
 use bluer::gatt::remote::Characteristic;
 use bluer::{Adapter, AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Session, Uuid};
-use futures::{StreamExt, pin_mut};
+use futures::{Stream, StreamExt, pin_mut};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -379,17 +381,8 @@ async fn run_atvv_transport(
 
     let (tx_ch, rx_ch, ctl_ch) = find_atvv_chars(device, tx_uuid, rx_uuid, ctl_uuid).await?;
 
-    let rx_stream = rx_ch
-        .notify()
-        .await
-        .map_err(|e| format!("subscribe RX notify: {e}"))?;
-    let ctl_stream = ctl_ch
-        .notify()
-        .await
-        .map_err(|e| format!("subscribe CTL notify: {e}"))?;
-
-    pin_mut!(rx_stream);
-    pin_mut!(ctl_stream);
+    let mut rx_stream = NotifyStream::subscribe(&rx_ch, "RX", instance_id).await?;
+    let mut ctl_stream = NotifyStream::subscribe(&ctl_ch, "CTL", instance_id).await?;
 
     let interaction_override =
         daemon_state.effective_interaction_model(instance_id, profile.audio.interaction_model);
@@ -444,6 +437,53 @@ async fn run_atvv_transport(
     }
 
     Ok(())
+}
+
+enum NotifyStream {
+    Io(CharacteristicReader),
+    Dbus(Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>),
+}
+
+impl NotifyStream {
+    async fn subscribe(
+        ch: &Characteristic,
+        label: &str,
+        instance_id: &InstanceId,
+    ) -> Result<Self, String> {
+        match ch.notify_io().await {
+            Ok(reader) => {
+                debug!(
+                    instance = %instance_id,
+                    channel = label,
+                    mtu = reader.mtu(),
+                    "Subscribed via BlueZ AcquireNotify socket"
+                );
+                Ok(Self::Io(reader))
+            }
+            Err(io_err) => {
+                debug!(
+                    instance = %instance_id,
+                    channel = label,
+                    "AcquireNotify unavailable ({io_err}); falling back to D-Bus StartNotify"
+                );
+                let stream = ch
+                    .notify()
+                    .await
+                    .map_err(|e| format!("subscribe {label} notify: {e}"))?;
+                Ok(Self::Dbus(Box::pin(stream)))
+            }
+        }
+    }
+
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Io(reader) => match reader.recv().await {
+                Ok(pkt) if !pkt.is_empty() => Some(pkt),
+                Ok(_) | Err(_) => None,
+            },
+            Self::Dbus(stream) => stream.next().await,
+        }
+    }
 }
 
 async fn send_commands(

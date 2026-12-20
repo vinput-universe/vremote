@@ -131,6 +131,44 @@ impl ImaAdpcmDecoder {
     }
 }
 
+/// First-order DC-blocking high-pass filter (~20 Hz cutoff at 16 kHz).
+///
+/// Removes DC bias accumulated by stateful IMA-ADPCM decoders or MEMS
+/// microphone preamps without affecting speech frequencies.
+#[derive(Debug, Clone, Default)]
+pub struct DcBlocker {
+    prev_in: f32,
+    prev_out: f32,
+}
+
+impl DcBlocker {
+    /// Pole radius for ~20 Hz cutoff at 16 kHz (`1 - 2*pi*20/16000 ≈ 0.992`).
+    const R: f32 = 0.992;
+
+    /// Create a new DC blocker with zeroed filter state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reset internal filter state (call at stream start or decoder resync).
+    pub fn reset(&mut self) {
+        self.prev_in = 0.0;
+        self.prev_out = 0.0;
+    }
+
+    /// Filter PCM S16LE samples in place with saturation.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn process_in_place(&mut self, samples: &mut [i16]) {
+        for sample in samples {
+            let x = f32::from(*sample);
+            let y = x - self.prev_in + Self::R * self.prev_out;
+            self.prev_in = x;
+            self.prev_out = y;
+            *sample = y.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        }
+    }
+}
+
 /// Apply gain in dB to PCM S16LE samples with saturation.
 #[allow(clippy::cast_possible_truncation)]
 pub fn apply_gain_db(samples: &mut [i16], gain_db: f32) {
@@ -232,5 +270,30 @@ mod tests {
     fn rms_db_of_silence_is_floor() {
         assert!((rms_db(&[0, 0, 0, 0]) - (-96.0)).abs() < 0.01);
         assert!(rms_db(&[i16::MAX, i16::MAX]) > -0.1);
+    }
+
+    #[test]
+    fn dc_blocker_removes_constant_bias_while_preserving_speech_tone() {
+        let mut blocker = DcBlocker::new();
+        let mut dc = vec![2000_i16; 1600];
+        blocker.process_in_place(&mut dc);
+        let tail_avg: f32 = dc[1200..].iter().map(|&s| f32::from(s)).sum::<f32>() / 400.0;
+        assert!(tail_avg.abs() < 5.0, "expected DC removed, got {tail_avg}");
+
+        blocker.reset();
+        let mut tone: Vec<i16> = (0..1600)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let v =
+                    (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 16_000.0).sin() * 10_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    v.round() as i16
+                }
+            })
+            .collect();
+        blocker.process_in_place(&mut tone);
+        let peak = tone[400..].iter().map(|&s| s.abs()).max().unwrap_or(0);
+        assert!(peak > 9800, "expected 1 kHz tone preserved, peak={peak}");
     }
 }

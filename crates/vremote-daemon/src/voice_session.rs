@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use vremote_core::audio::{
-    ImaAdpcmDecoder, apply_gain_db, deframe_atvv_6b, deframe_header_strip, rms_db,
+    DcBlocker, ImaAdpcmDecoder, apply_gain_db, deframe_atvv_6b, deframe_header_strip, rms_db,
     upsample_8k_to_16k,
 };
 use vremote_core::profile::{InstanceId, Profile};
@@ -37,6 +37,7 @@ pub struct VoiceSession<'a> {
     mic_active: bool,
     keepalive_deadline: Option<Instant>,
     decoder: ImaAdpcmDecoder,
+    dc_blocker: DcBlocker,
     rx_accum: Vec<u8>,
     frame_buf: Vec<u8>,
     pcm_buf: Vec<i16>,
@@ -66,6 +67,7 @@ impl<'a> VoiceSession<'a> {
             mic_active: false,
             keepalive_deadline: None,
             decoder: ImaAdpcmDecoder::new(),
+            dc_blocker: DcBlocker::new(),
             rx_accum: Vec::with_capacity(256),
             frame_buf: Vec::with_capacity(256),
             pcm_buf: Vec::with_capacity(512),
@@ -229,6 +231,7 @@ impl<'a> VoiceSession<'a> {
                     self.stream.sample_rate = sample_rate;
                     self.rx_accum.clear();
                     self.decoder.reset(predictor, step_index);
+                    self.dc_blocker.reset();
                 }
                 ProtocolEvent::ControlRejected { detail } => {
                     warn!(instance = %self.instance_id, %detail, "Voice protocol rejected control request");
@@ -282,6 +285,7 @@ impl<'a> VoiceSession<'a> {
             .map(|interval| Instant::now() + interval);
         self.rx_accum.clear();
         self.decoder.reset(0, 0);
+        self.dc_blocker.reset();
         self.frame_count = 0;
         self.vinput_pipe = start_vinput_stream(self.daemon_state.vinput_sync());
         self.daemon_state
@@ -290,9 +294,12 @@ impl<'a> VoiceSession<'a> {
     }
 
     fn stop_capture(&mut self, reason: vremote_core::protocol::CaptureStopReason) {
+        let (underruns, overruns) = self.mic.take_stats();
         info!(
             instance = %self.instance_id,
             frames = self.frame_count,
+            underruns,
+            overruns,
             ?reason,
             "Voice capture stopped"
         );
@@ -359,6 +366,7 @@ impl<'a> VoiceSession<'a> {
         if self.daemon_state.is_muted(self.instance_id) {
             out_samples.fill(0);
         } else {
+            self.dc_blocker.process_in_place(out_samples);
             let gain_db = self
                 .daemon_state
                 .effective_gain_db(self.instance_id, self.profile.audio.default_gain_db);

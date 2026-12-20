@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -40,7 +40,7 @@ gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
-pipewire = "0.9"
+pipewire = { version = "0.9", features = ["v0_3_49"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # Share GPUI’s SVG renderer to avoid shipping two copies in vremote-gui.
 resvg = "0.49"
