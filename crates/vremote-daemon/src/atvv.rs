@@ -214,12 +214,9 @@ async fn watch_device_lifecycle(
             )
             .await;
             daemon_state.unregister_mic_controller(&instance_id);
-            mic.release(&instance_id);
             daemon_state.update_instance(&instance_id, |i| {
                 i.connected = false;
-                i.active_audio = false;
             });
-            daemon_state.emit_audio_level(&instance_id, false, -96.0);
             if let Err(err) = result {
                 warn!(instance = %instance_id, "ATVV session ended: {err}");
             }
@@ -389,7 +386,7 @@ async fn run_atvv_transport(
     let protocol = create_voice_protocol(&profile.audio, Some(interaction_override))
         .map_err(|e| format!("create voice protocol: {e}"))?;
 
-    let mut session = VoiceSession::new(instance_id, profile, mic, daemon_state, protocol);
+    let mut session = VoiceSession::new(instance_id, profile, mic.as_ref(), daemon_state, protocol);
     let init_cmds = session.initial_commands();
     send_commands(&tx_ch, instance_id, init_cmds).await;
 
