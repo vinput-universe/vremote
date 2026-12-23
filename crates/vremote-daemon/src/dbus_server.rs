@@ -139,14 +139,7 @@ impl VremoteDbusService {
         gesture: &str,
         action_json: &str,
     ) -> fdo::Result<()> {
-        let gesture_kind = match gesture {
-            "tap" => GestureKind::Tap,
-            "double_tap" => GestureKind::DoubleTap,
-            "hold" => GestureKind::Hold,
-            other => {
-                return Err(fdo::Error::InvalidArgs(format!("unknown gesture: {other}")));
-            }
-        };
+        let gesture_kind: GestureKind = gesture.parse().map_err(fdo::Error::InvalidArgs)?;
         let action: Action = serde_json::from_str(action_json)
             .map_err(|e| fdo::Error::InvalidArgs(format!("invalid action JSON: {e}")))?;
         info!(
@@ -293,5 +286,52 @@ async fn emit_signal(emitter: &SignalEmitter<'_>, evt: DaemonEvent) {
 
     if let Err(err) = result {
         warn!("Failed to emit D-Bus signal: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vremote_core::store::LocalStore;
+
+    use super::*;
+
+    #[test]
+    fn dbus_handlers_validate_gesture_json_and_roundtrip_bindings() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = LocalStore::new(dir.path().join("data"), dir.path().join("config"));
+        let state = Arc::new(DaemonState::with_store("0.2.2", "vremote", store));
+        let svc = VremoteDbusService {
+            state: Arc::clone(&state),
+        };
+        let id = "bluetooth:2717:32b8:aa:bb:cc";
+
+        // Unknown gesture and invalid JSON are rejected with InvalidArgs.
+        assert!(
+            svc.set_instance_binding(id, "ok", "triple_tap", r#"{"type":"none"}"#)
+                .is_err()
+        );
+        assert!(
+            svc.set_instance_binding(id, "ok", "tap", "not json")
+                .is_err()
+        );
+
+        // Valid binding persists and round-trips through JSON.
+        svc.set_instance_binding(id, "ok", "double_tap", r#"{"type":"key","keys":["KEY_A"]}"#)
+            .map_err(|e| e.to_string())?;
+        let json = svc.get_instance_bindings(id).map_err(|e| e.to_string())?;
+        let parsed: Vec<Binding> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].gesture, GestureKind::DoubleTap);
+
+        // Learn mode updates DaemonStatus atomically.
+        svc.set_learn_mode(id, true);
+        let status = svc.get_status();
+        assert_eq!(status.status, "learning");
+        assert_eq!(status.learn_instance, id);
+
+        svc.reset_instance_bindings(id).map_err(|e| e.to_string())?;
+        let cleared = svc.get_instance_bindings(id).map_err(|e| e.to_string())?;
+        assert_eq!(cleared, "[]");
+        Ok(())
     }
 }

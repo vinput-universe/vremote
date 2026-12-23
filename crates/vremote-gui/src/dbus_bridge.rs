@@ -229,14 +229,9 @@ async fn execute_gui_command(
             gesture,
             action,
         } => {
-            let gesture_str = match gesture {
-                GestureKind::Tap => "tap",
-                GestureKind::DoubleTap => "double_tap",
-                GestureKind::Hold => "hold",
-            };
             if let Ok(action_json) = serde_json::to_string(&action) {
                 if proxy
-                    .set_instance_binding(&instance_id, &target, gesture_str, &action_json)
+                    .set_instance_binding(&instance_id, &target, gesture.as_str(), &action_json)
                     .await
                     .is_ok()
                 {

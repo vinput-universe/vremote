@@ -228,6 +228,30 @@ pub enum GestureKind {
     Hold,
 }
 
+impl GestureKind {
+    /// Canonical wire string representation (`"tap"`, `"double_tap"`, `"hold"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tap => "tap",
+            Self::DoubleTap => "double_tap",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+impl std::str::FromStr for GestureKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "tap" => Ok(Self::Tap),
+            "double_tap" => Ok(Self::DoubleTap),
+            "hold" => Ok(Self::Hold),
+            other => Err(format!("unknown gesture: {other}")),
+        }
+    }
+}
+
 /// Microphone control operation for [`Action::Mic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

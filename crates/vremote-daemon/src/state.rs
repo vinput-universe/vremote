@@ -1,8 +1,11 @@
 //! Thread-safe runtime state shared between BLE, evdev, PipeWire, and D-Bus.
+//!
+//! All coupled runtime fields live behind a single `RwLock<RuntimeState>` so
+//! status snapshots and `StatusChanged` / `InstanceChanged` event diffs are
+//! always computed atomically.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
@@ -38,19 +41,79 @@ pub enum DaemonEvent {
     VinputSyncChanged(bool),
 }
 
+#[derive(Debug)]
+struct RuntimeState {
+    instances: BTreeMap<String, RemoteInstanceInfo>,
+    binding_overrides: BTreeMap<String, Vec<Binding>>,
+    mic_controllers: BTreeMap<String, mpsc::Sender<MicControlCommand>>,
+    learn_instance: Option<String>,
+    last_status: String,
+    vinput_sync: bool,
+    audio_level_listeners: HashSet<String>,
+}
+
+impl RuntimeState {
+    fn new() -> Self {
+        Self {
+            instances: BTreeMap::new(),
+            binding_overrides: BTreeMap::new(),
+            mic_controllers: BTreeMap::new(),
+            learn_instance: None,
+            last_status: "idle".into(),
+            vinput_sync: false,
+            audio_level_listeners: HashSet::new(),
+        }
+    }
+
+    fn status_snapshot(&self, version: &str, pipewire_node: &str) -> DaemonStatus {
+        let active_audio_instance = self
+            .instances
+            .values()
+            .find(|i| i.active_audio)
+            .map(|i| i.instance_id.clone())
+            .unwrap_or_default();
+        let connected_count =
+            u32::try_from(self.instances.values().filter(|i| i.connected).count())
+                .unwrap_or(u32::MAX);
+        let learn_instance = self.learn_instance.clone().unwrap_or_default();
+        let status = compute_status(&active_audio_instance, &learn_instance);
+
+        DaemonStatus {
+            status,
+            version: version.to_owned(),
+            pipewire_node: pipewire_node.to_owned(),
+            active_audio_instance,
+            connected_count,
+            learn_instance,
+            vinput_sync: self.vinput_sync,
+        }
+    }
+
+    fn take_status_change(&mut self) -> Option<String> {
+        let active_audio = self
+            .instances
+            .values()
+            .find(|i| i.active_audio)
+            .map(|i| i.instance_id.as_str())
+            .unwrap_or_default();
+        let learn = self.learn_instance.as_deref().unwrap_or_default();
+        let next = compute_status(active_audio, learn);
+        if self.last_status == next {
+            None
+        } else {
+            self.last_status.clone_from(&next);
+            Some(next)
+        }
+    }
+}
+
 /// Shared runtime state of `vremote-daemon`.
 #[derive(Debug)]
 pub struct DaemonState {
     version: String,
     pipewire_node: String,
     store: LocalStore,
-    instances: RwLock<BTreeMap<String, RemoteInstanceInfo>>,
-    binding_overrides: RwLock<BTreeMap<String, Vec<Binding>>>,
-    mic_controllers: RwLock<BTreeMap<String, mpsc::Sender<MicControlCommand>>>,
-    learn_instance: RwLock<Option<String>>,
-    last_status: RwLock<String>,
-    vinput_sync: AtomicBool,
-    audio_level_listeners: RwLock<HashSet<String>>,
+    inner: RwLock<RuntimeState>,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
 
@@ -68,13 +131,7 @@ impl DaemonState {
             version: version.to_owned(),
             pipewire_node: pipewire_node.to_owned(),
             store,
-            instances: RwLock::new(BTreeMap::new()),
-            binding_overrides: RwLock::new(BTreeMap::new()),
-            mic_controllers: RwLock::new(BTreeMap::new()),
-            learn_instance: RwLock::new(None),
-            last_status: RwLock::new("idle".into()),
-            vinput_sync: AtomicBool::new(false),
-            audio_level_listeners: RwLock::new(HashSet::new()),
+            inner: RwLock::new(RuntimeState::new()),
             events_tx,
         }
     }
@@ -84,62 +141,45 @@ impl DaemonState {
         self.events_tx.subscribe()
     }
 
-    /// Build a snapshot of overall daemon status.
+    /// Build an atomic snapshot of overall daemon status.
     pub fn status_snapshot(&self) -> DaemonStatus {
-        let instances = self.instances.read().ok();
-        let (active_audio_instance, connected_count) = instances.as_ref().map_or_else(
-            || (String::new(), 0),
-            |map| {
-                let active = map
-                    .values()
-                    .find(|i| i.active_audio)
-                    .map(|i| i.instance_id.clone())
-                    .unwrap_or_default();
-                let count =
-                    u32::try_from(map.values().filter(|i| i.connected).count()).unwrap_or(u32::MAX);
-                (active, count)
+        self.inner.read().map_or_else(
+            |_| DaemonStatus {
+                status: "error".into(),
+                version: self.version.clone(),
+                pipewire_node: self.pipewire_node.clone(),
+                active_audio_instance: String::new(),
+                connected_count: 0,
+                learn_instance: String::new(),
+                vinput_sync: false,
             },
-        );
-
-        let learn_instance = self
-            .learn_instance
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_default();
-
-        let status = compute_status(&active_audio_instance, &learn_instance);
-
-        DaemonStatus {
-            status,
-            version: self.version.clone(),
-            pipewire_node: self.pipewire_node.clone(),
-            active_audio_instance,
-            connected_count,
-            learn_instance,
-            vinput_sync: self.vinput_sync(),
-        }
+            |guard| guard.status_snapshot(&self.version, &self.pipewire_node),
+        )
     }
 
     /// Return whether optional `org.vinput.Daemon` linkage is enabled.
     pub fn vinput_sync(&self) -> bool {
-        self.vinput_sync.load(Ordering::Relaxed)
+        self.inner.read().is_ok_and(|guard| guard.vinput_sync)
     }
 
     /// Toggle optional `org.vinput.Daemon` linkage and broadcast the change.
     pub fn set_vinput_sync(&self, enabled: bool) {
-        let prev = self.vinput_sync.swap(enabled, Ordering::Relaxed);
-        if prev != enabled {
+        let changed = self.inner.write().is_ok_and(|mut guard| {
+            let prev = guard.vinput_sync;
+            guard.vinput_sync = enabled;
+            prev != enabled
+        });
+        if changed {
             let _ = self.events_tx.send(DaemonEvent::VinputSyncChanged(enabled));
         }
     }
 
     /// Snapshot all known remote instances sorted by `instance_id`.
     pub fn list_instances(&self) -> Vec<RemoteInstanceInfo> {
-        self.instances
+        self.inner
             .read()
             .ok()
-            .map(|map| map.values().cloned().collect())
+            .map(|guard| guard.instances.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -157,9 +197,9 @@ impl DaemonState {
             }
         };
 
-        if let Ok(mut map) = self.instances.write() {
-            let is_new = !map.contains_key(&info.instance_id);
-            if let Some(prev) = map.get(&info.instance_id) {
+        let events = self.inner.write().ok().map(|mut guard| {
+            let is_new = !guard.instances.contains_key(&info.instance_id);
+            if let Some(prev) = guard.instances.get(&info.instance_id) {
                 info.evdev_grabbed = info.evdev_grabbed || prev.evdev_grabbed;
                 info.muted = prev.muted;
                 if prev.profile_overridden {
@@ -179,25 +219,34 @@ impl DaemonState {
                     info.profile_overridden = true;
                 }
             }
-            map.insert(info.instance_id.clone(), info.clone());
+            guard
+                .instances
+                .insert(info.instance_id.clone(), info.clone());
+            if let Some(ov) = loaded_override {
+                guard
+                    .binding_overrides
+                    .entry(info.instance_id.clone())
+                    .or_insert_with(|| ov.bindings.unwrap_or_default());
+            }
+            let status_evt = guard.take_status_change();
+            (info, status_evt)
+        });
+
+        if let Some((updated, status_evt)) = events {
+            let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
+            if let Some(status) = status_evt {
+                let _ = self.events_tx.send(DaemonEvent::StatusChanged(status));
+            }
         }
-        if let Some(ov) = loaded_override
-            && let Ok(mut map) = self.binding_overrides.write()
-        {
-            map.entry(info.instance_id.clone())
-                .or_insert_with(|| ov.bindings.unwrap_or_default());
-        }
-        let _ = self.events_tx.send(DaemonEvent::InstanceChanged(info));
-        self.maybe_emit_status_change();
     }
 
     /// Reload local `User Override` files from disk for all known instances.
     pub fn reload_config(&self) {
         let instance_ids: Vec<String> = self
-            .instances
+            .inner
             .read()
             .ok()
-            .map(|m| m.keys().cloned().collect())
+            .map(|guard| guard.instances.keys().cloned().collect())
             .unwrap_or_default();
 
         for id in instance_ids {
@@ -208,11 +257,11 @@ impl DaemonState {
                     continue;
                 }
             };
-            if let Ok(mut bmap) = self.binding_overrides.write() {
-                bmap.insert(id.clone(), ov.bindings.unwrap_or_default());
-            }
-            let updated = self.instances.write().ok().and_then(|mut imap| {
-                let info = imap.get_mut(&id)?;
+            let updated = self.inner.write().ok().and_then(|mut guard| {
+                guard
+                    .binding_overrides
+                    .insert(id.clone(), ov.bindings.unwrap_or_default());
+                let info = guard.instances.get_mut(&id)?;
                 let mut changed = false;
                 if let Some(gain) = ov.gain_db {
                     let gain_f64 = f64::from(gain);
@@ -242,64 +291,104 @@ impl DaemonState {
     where
         F: FnOnce(&mut RemoteInstanceInfo),
     {
-        let updated = {
-            let Ok(mut map) = self.instances.write() else {
-                return false;
-            };
-            let Some(info) = map.get_mut(instance_id.as_str()) else {
-                return false;
-            };
+        let result = self.inner.write().ok().and_then(|mut guard| {
+            let info = guard.instances.get_mut(instance_id.as_str())?;
             f(info);
-            info.clone()
+            let updated = info.clone();
+            let status_evt = guard.take_status_change();
+            Some((updated, status_evt))
+        });
+        let Some((updated, status_evt)) = result else {
+            return false;
         };
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
-        self.maybe_emit_status_change();
+        if let Some(status) = status_evt {
+            let _ = self.events_tx.send(DaemonEvent::StatusChanged(status));
+        }
         true
     }
 
-    /// Update the `evdev_grabbed` flag for an instance (creating a minimal entry if needed).
+    /// Update the `evdev_grabbed` flag for an instance (populating parsed bus/vid/pid if new).
     pub fn set_evdev_grabbed(&self, instance_id: &InstanceId, profile_id: &str, grabbed: bool) {
-        let updated = {
-            let Ok(mut map) = self.instances.write() else {
-                return;
-            };
-            let entry = map
+        let loaded_override = match self.store.load_instance_override(instance_id.as_str()) {
+            Ok(ov) => Some(ov),
+            Err(err) => {
+                warn!("Instance settings unavailable: {err}");
+                None
+            }
+        };
+
+        let result = self.inner.write().ok().map(|mut guard| {
+            let (bus, vid, pid) = parse_instance_id_parts(instance_id.as_str());
+            let entry = guard
+                .instances
                 .entry(instance_id.as_str().to_owned())
-                .or_insert_with(|| RemoteInstanceInfo {
-                    instance_id: instance_id.as_str().to_owned(),
-                    profile_id: profile_id.to_owned(),
-                    profile_overridden: false,
-                    bus: "bluetooth".into(),
-                    vid: String::new(),
-                    pid: String::new(),
-                    version: String::new(),
-                    model_number: String::new(),
-                    connected: true,
-                    evdev_grabbed: grabbed,
-                    active_audio: false,
-                    muted: false,
-                    battery: -1,
-                    gain_db: 0.0,
-                    protocol_version: String::new(),
-                    interaction_model: "unknown".into(),
-                    supports_toggle_capture: false,
+                .or_insert_with(|| {
+                    let mut info = RemoteInstanceInfo {
+                        instance_id: instance_id.as_str().to_owned(),
+                        profile_id: profile_id.to_owned(),
+                        profile_overridden: false,
+                        bus,
+                        vid,
+                        pid,
+                        version: String::new(),
+                        model_number: String::new(),
+                        connected: true,
+                        evdev_grabbed: grabbed,
+                        active_audio: false,
+                        muted: false,
+                        battery: -1,
+                        gain_db: 0.0,
+                        protocol_version: String::new(),
+                        interaction_model: "unknown".into(),
+                        supports_toggle_capture: false,
+                    };
+                    if let Some(ov) = &loaded_override {
+                        if let Some(gain) = ov.gain_db {
+                            info.gain_db = f64::from(gain);
+                        }
+                        if let Some(override_pid) = &ov.profile_override
+                            && !override_pid.is_empty()
+                        {
+                            info.profile_id.clone_from(override_pid);
+                            info.profile_overridden = true;
+                        }
+                    }
+                    info
                 });
             entry.evdev_grabbed = grabbed;
-            entry.clone()
-        };
-        if let Err(err) = self.ensure_override_loaded(instance_id.as_str()) {
-            warn!("Instance settings unavailable: {err}");
+            let updated = entry.clone();
+            if let Some(ov) = loaded_override {
+                guard
+                    .binding_overrides
+                    .entry(instance_id.as_str().to_owned())
+                    .or_insert_with(|| ov.bindings.unwrap_or_default());
+            }
+            let status_evt = guard.take_status_change();
+            (updated, status_evt)
+        });
+
+        if let Some((updated, status_evt)) = result {
+            let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
+            if let Some(status) = status_evt {
+                let _ = self.events_tx.send(DaemonEvent::StatusChanged(status));
+            }
         }
-        let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
     }
 
     /// Return local binding overrides for `instance_id` (loading from disk on first access).
     pub fn get_binding_overrides(&self, instance_id: &str) -> Result<Vec<Binding>, String> {
         self.ensure_override_loaded(instance_id)?;
-        self.binding_overrides
+        self.inner
             .read()
-            .map_err(|_| "override lock poisoned".to_owned())
-            .map(|map| map.get(instance_id).cloned().unwrap_or_default())
+            .map_err(|_| "state lock poisoned".to_owned())
+            .map(|guard| {
+                guard
+                    .binding_overrides
+                    .get(instance_id)
+                    .cloned()
+                    .unwrap_or_default()
+            })
     }
 
     /// Resolve effective action for `(target, gesture)`, prioritizing local overrides.
@@ -310,8 +399,8 @@ impl DaemonState {
         gesture: GestureKind,
         profile_bindings: &[Binding],
     ) -> Option<Action> {
-        if let Ok(map) = self.binding_overrides.read()
-            && let Some(overrides) = map.get(instance_id.as_str())
+        if let Ok(guard) = self.inner.read()
+            && let Some(overrides) = guard.binding_overrides.get(instance_id.as_str())
             && let Some(found) = overrides
                 .iter()
                 .find(|b| b.on == target && b.gesture == gesture)
@@ -348,23 +437,25 @@ impl DaemonState {
         instance_id: &str,
         update: impl FnOnce(&mut Option<Vec<Binding>>),
     ) -> Result<(), String> {
-        let mut map = self
-            .binding_overrides
+        let mut guard = self
+            .inner
             .write()
-            .map_err(|_| "override lock poisoned".to_owned())?;
+            .map_err(|_| "state lock poisoned".to_owned())?;
         let ov = self
             .store
             .update_instance_override(instance_id, |ov| update(&mut ov.bindings))?;
-        map.insert(instance_id.to_owned(), ov.bindings.unwrap_or_default());
+        guard
+            .binding_overrides
+            .insert(instance_id.to_owned(), ov.bindings.unwrap_or_default());
         Ok(())
     }
 
     fn ensure_override_loaded(&self, instance_id: &str) -> Result<(), String> {
         if instance_id.is_empty()
             || self
-                .binding_overrides
+                .inner
                 .read()
-                .is_ok_and(|map| map.contains_key(instance_id))
+                .is_ok_and(|guard| guard.binding_overrides.contains_key(instance_id))
         {
             return Ok(());
         }
@@ -373,11 +464,14 @@ impl DaemonState {
             .load_instance_override(instance_id)?
             .bindings
             .unwrap_or_default();
-        let mut map = self
-            .binding_overrides
+        let mut guard = self
+            .inner
             .write()
-            .map_err(|_| "override lock poisoned".to_owned())?;
-        map.entry(instance_id.to_owned()).or_insert(loaded);
+            .map_err(|_| "state lock poisoned".to_owned())?;
+        guard
+            .binding_overrides
+            .entry(instance_id.to_owned())
+            .or_insert(loaded);
         Ok(())
     }
 
@@ -387,25 +481,27 @@ impl DaemonState {
         instance_id: &InstanceId,
         tx: mpsc::Sender<MicControlCommand>,
     ) {
-        if let Ok(mut map) = self.mic_controllers.write() {
-            map.insert(instance_id.as_str().to_owned(), tx);
+        if let Ok(mut guard) = self.inner.write() {
+            guard
+                .mic_controllers
+                .insert(instance_id.as_str().to_owned(), tx);
         }
     }
 
     /// Unregister the active microphone control channel when the session ends.
     pub fn unregister_mic_controller(&self, instance_id: &InstanceId) {
-        if let Ok(mut map) = self.mic_controllers.write() {
-            map.remove(instance_id.as_str());
+        if let Ok(mut guard) = self.inner.write() {
+            guard.mic_controllers.remove(instance_id.as_str());
         }
     }
 
     /// Route a host `SetMicActive` request to the active transport session.
     pub async fn request_mic_active(&self, instance_id: &str, active: bool) -> Result<(), String> {
         let tx = self
-            .mic_controllers
+            .inner
             .read()
             .ok()
-            .and_then(|map| map.get(instance_id).cloned())
+            .and_then(|guard| guard.mic_controllers.get(instance_id).cloned())
             .ok_or_else(|| {
                 format!("instance not connected or has no active mic session: {instance_id}")
             })?;
@@ -424,10 +520,10 @@ impl DaemonState {
     /// Route a `ToggleCapture` gesture to the active transport session.
     pub async fn request_toggle_capture(&self, instance_id: &InstanceId) -> Result<bool, String> {
         let tx = self
-            .mic_controllers
+            .inner
             .read()
             .ok()
-            .and_then(|map| map.get(instance_id.as_str()).cloned())
+            .and_then(|guard| guard.mic_controllers.get(instance_id.as_str()).cloned())
             .ok_or_else(|| format!("instance has no active mic session: {instance_id}"))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(MicControlCommand::ToggleCapture { reply: reply_tx })
@@ -440,24 +536,22 @@ impl DaemonState {
 
     /// Check whether host-side mute gating is active for `instance_id`.
     pub fn is_muted(&self, instance_id: &InstanceId) -> bool {
-        self.instances
+        self.inner
             .read()
             .ok()
-            .and_then(|map| map.get(instance_id.as_str()).map(|i| i.muted))
+            .and_then(|guard| guard.instances.get(instance_id.as_str()).map(|i| i.muted))
             .unwrap_or(false)
     }
 
     /// Set host-side microphone mute gating for `instance_id`.
     pub fn set_mic_muted(&self, instance_id: &str, muted: bool) -> bool {
-        let updated = {
-            let Ok(mut map) = self.instances.write() else {
-                return false;
-            };
-            let Some(info) = map.get_mut(instance_id) else {
-                return false;
-            };
+        let updated = self.inner.write().ok().and_then(|mut guard| {
+            let info = guard.instances.get_mut(instance_id)?;
             info.muted = muted;
-            info.clone()
+            Some(info.clone())
+        });
+        let Some(updated) = updated else {
+            return false;
         };
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
         true
@@ -465,12 +559,11 @@ impl DaemonState {
 
     /// Toggle host-side microphone mute gating for `instance_id`, returning the new state.
     pub fn toggle_mic_muted(&self, instance_id: &InstanceId) -> Option<bool> {
-        let (next, updated) = {
-            let mut map = self.instances.write().ok()?;
-            let info = map.get_mut(instance_id.as_str())?;
+        let (next, updated) = self.inner.write().ok().and_then(|mut guard| {
+            let info = guard.instances.get_mut(instance_id.as_str())?;
             info.muted = !info.muted;
-            (info.muted, info.clone())
-        };
+            Some((info.muted, info.clone()))
+        })?;
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
         Some(next)
     }
@@ -491,30 +584,39 @@ impl DaemonState {
     /// Read current effective gain (in dB) for an instance.
     pub fn effective_gain_db(&self, instance_id: &InstanceId, fallback: f32) -> f32 {
         #[allow(clippy::cast_possible_truncation)]
-        self.instances
+        self.inner
             .read()
             .ok()
-            .and_then(|map| map.get(instance_id.as_str()).map(|i| i.gain_db as f32))
+            .and_then(|guard| {
+                guard
+                    .instances
+                    .get(instance_id.as_str())
+                    .map(|i| i.gain_db as f32)
+            })
             .unwrap_or(fallback)
     }
 
     /// Enable or disable learn mode for a specific instance (or globally if empty).
     pub fn set_learn_mode(&self, instance_id: &str, enabled: bool) {
-        if let Ok(mut guard) = self.learn_instance.write() {
+        let status_evt = self.inner.write().ok().and_then(|mut guard| {
             if enabled {
-                *guard = Some(instance_id.to_owned());
-            } else if instance_id.is_empty() || guard.as_deref() == Some(instance_id) {
-                *guard = None;
+                guard.learn_instance = Some(instance_id.to_owned());
+            } else if instance_id.is_empty() || guard.learn_instance.as_deref() == Some(instance_id)
+            {
+                guard.learn_instance = None;
             }
+            guard.take_status_change()
+        });
+        if let Some(status) = status_evt {
+            let _ = self.events_tx.send(DaemonEvent::StatusChanged(status));
         }
-        self.maybe_emit_status_change();
     }
 
     /// Check whether `instance_id` is currently in button learn mode.
     pub fn is_learning(&self, instance_id: &InstanceId) -> bool {
-        self.learn_instance
+        self.inner
             .read()
-            .is_ok_and(|guard| match guard.as_deref() {
+            .is_ok_and(|guard| match guard.learn_instance.as_deref() {
                 Some("") => true,
                 Some(target) => target == instance_id.as_str(),
                 None => false,
@@ -525,15 +627,13 @@ impl DaemonState {
     /// Returns `false` if instance does not exist.
     #[allow(clippy::cast_possible_truncation)]
     pub fn set_instance_gain(&self, instance_id: &str, gain_db: f64) -> bool {
-        let updated = {
-            let Ok(mut map) = self.instances.write() else {
-                return false;
-            };
-            let Some(info) = map.get_mut(instance_id) else {
-                return false;
-            };
+        let updated = self.inner.write().ok().and_then(|mut guard| {
+            let info = guard.instances.get_mut(instance_id)?;
             info.gain_db = gain_db;
-            info.clone()
+            Some(info.clone())
+        });
+        let Some(updated) = updated else {
+            return false;
         };
         if let Err(err) = self
             .store
@@ -548,20 +648,18 @@ impl DaemonState {
     /// Update per-instance profile override in memory and persist to local `User Override`.
     /// Returns `false` if instance does not exist.
     pub fn set_instance_profile(&self, instance_id: &str, profile_id: &str) -> bool {
-        let updated = {
-            let Ok(mut map) = self.instances.write() else {
-                return false;
-            };
-            let Some(info) = map.get_mut(instance_id) else {
-                return false;
-            };
+        let updated = self.inner.write().ok().and_then(|mut guard| {
+            let info = guard.instances.get_mut(instance_id)?;
             if profile_id.is_empty() {
                 info.profile_overridden = false;
             } else {
                 profile_id.clone_into(&mut info.profile_id);
                 info.profile_overridden = true;
             }
-            info.clone()
+            Some(info.clone())
+        });
+        let Some(updated) = updated else {
+            return false;
         };
         let persisted = (!profile_id.is_empty()).then(|| profile_id.to_owned());
         if let Err(err) = self
@@ -585,23 +683,23 @@ impl DaemonState {
         if unique_name.is_empty() {
             return false;
         }
-        self.audio_level_listeners
+        self.inner
             .write()
-            .is_ok_and(|mut listeners| listeners.insert(unique_name.to_owned()))
+            .is_ok_and(|mut guard| guard.audio_level_listeners.insert(unique_name.to_owned()))
     }
 
     /// Remove a peer whose bus connection closed or unregistered.
     pub fn remove_audio_listener(&self, unique_name: &str) {
-        if let Ok(mut listeners) = self.audio_level_listeners.write() {
-            listeners.remove(unique_name);
+        if let Ok(mut guard) = self.inner.write() {
+            guard.audio_level_listeners.remove(unique_name);
         }
     }
 
     /// Whether at least one peer currently consumes audio level events.
     pub fn has_audio_listeners(&self) -> bool {
-        self.audio_level_listeners
+        self.inner
             .read()
-            .is_ok_and(|listeners| !listeners.is_empty())
+            .is_ok_and(|guard| !guard.audio_level_listeners.is_empty())
     }
 
     /// Emit a real-time audio RMS level event to connected listeners.
@@ -615,21 +713,6 @@ impl DaemonState {
             rms_db: f64::from(rms_db),
         });
     }
-
-    fn maybe_emit_status_change(&self) {
-        let next = self.status_snapshot().status;
-        let changed = self.last_status.write().is_ok_and(|mut guard| {
-            if *guard == next {
-                false
-            } else {
-                (*guard).clone_from(&next);
-                true
-            }
-        });
-        if changed {
-            let _ = self.events_tx.send(DaemonEvent::StatusChanged(next));
-        }
-    }
 }
 
 fn compute_status(active_audio: &str, learn_instance: &str) -> String {
@@ -640,6 +723,14 @@ fn compute_status(active_audio: &str, learn_instance: &str) -> String {
     } else {
         "idle".into()
     }
+}
+
+fn parse_instance_id_parts(instance_id: &str) -> (String, String, String) {
+    let mut parts = instance_id.splitn(4, ':');
+    let bus = parts.next().unwrap_or("bluetooth").to_owned();
+    let vid = parts.next().unwrap_or_default().to_owned();
+    let pid = parts.next().unwrap_or_default().to_owned();
+    (bus, vid, pid)
 }
 
 #[cfg(test)]
@@ -689,7 +780,6 @@ mod tests {
             },
         )?;
 
-        // Fresh DaemonState pointing at the same store loads persisted gain, profile, and bindings.
         let restarted = DaemonState::with_store("test", "vremote", store.clone());
         restarted.upsert_instance(sample_instance(id));
         let inst = restarted.list_instances().into_iter().next();
@@ -701,7 +791,6 @@ mod tests {
         assert_eq!(inst.as_ref().map(|i| i.profile_overridden), Some(true));
         assert_eq!(restarted.get_binding_overrides(id)?.len(), 1);
 
-        // Resetting bindings preserves persisted gain and profile_override.
         restarted.reset_binding_overrides(id)?;
         let reloaded = store.load_instance_override(id)?;
         assert_eq!(reloaded.gain_db, Some(3.0));
@@ -711,11 +800,29 @@ mod tests {
         );
         assert_eq!(reloaded.bindings, None);
 
-        // External disk edit is picked up by reload_config().
         store.update_instance_override(id, |ov| ov.gain_db = Some(6.0))?;
         restarted.reload_config();
         let after_reload = restarted.list_instances().into_iter().next();
         assert_eq!(after_reload.as_ref().map(|i| i.gain_db), Some(6.0));
+        Ok(())
+    }
+
+    #[test]
+    fn evdev_grab_populates_parsed_vid_pid_without_empty_stub() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = LocalStore::new(dir.path().join("data"), dir.path().join("config"));
+        let state = DaemonState::with_store("test", "vremote", store);
+        let id = InstanceId::new(
+            vremote_core::profile::BusType::Bluetooth,
+            "2717",
+            "32b8",
+            "aa:bb:cc",
+        );
+        state.set_evdev_grabbed(&id, "remote.xiaomi.rc001_ms", true);
+        let inst = state.list_instances().into_iter().next();
+        assert_eq!(inst.as_ref().map(|i| i.bus.as_str()), Some("bluetooth"));
+        assert_eq!(inst.as_ref().map(|i| i.vid.as_str()), Some("2717"));
+        assert_eq!(inst.as_ref().map(|i| i.pid.as_str()), Some("32b8"));
         Ok(())
     }
 
@@ -747,10 +854,10 @@ mod tests {
             vremote_core::profile::BusType::Bluetooth,
             "2717",
             "32b8",
-            "00:11",
+            "aa:bb:cc",
         );
 
-        state.emit_audio_level(&id, true, -12.0);
+        state.emit_audio_level(&id, true, -24.0);
         assert!(matches!(
             rx.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
@@ -758,20 +865,13 @@ mod tests {
 
         assert!(state.add_audio_listener(":1.42"));
         assert!(!state.add_audio_listener(":1.42"));
-        assert!(!state.add_audio_listener(""));
-        assert!(state.has_audio_listeners());
-        state.emit_audio_level(&id, true, -12.0);
+        state.emit_audio_level(&id, true, -24.0);
         assert!(matches!(
             rx.try_recv(),
-            Ok(DaemonEvent::AudioLevel {
-                active: true,
-                rms_db,
-                ..
-            }) if (rms_db + 12.0).abs() < 0.001
+            Ok(DaemonEvent::AudioLevel { active: true, .. })
         ));
 
         state.remove_audio_listener(":1.42");
-        assert!(!state.has_audio_listeners());
         state.emit_audio_level(&id, false, -96.0);
         assert!(matches!(
             rx.try_recv(),

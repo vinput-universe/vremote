@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 use vremote_core::gesture::{GestureEvent, GestureFsm, GestureTiming};
 use vremote_core::profile::{
-    Action, Binding, BusType, DeviceFingerprint, GestureKind, InstanceId, MicActionOp, Profile,
+    Action, Binding, BusType, DeviceFingerprint, InstanceId, MicActionOp, Profile,
     select_best_evdev_profile,
 };
 use vremote_dbus::ButtonEventPayload;
@@ -421,7 +421,7 @@ impl InputProcessor {
                 button_id: evt.target.clone(),
                 raw_code: String::new(),
                 phase: "gesture".into(),
-                gesture: gesture_str(evt.kind).into(),
+                gesture: evt.kind.as_str().into(),
                 target: evt.target.clone(),
                 timestamp_ms,
             });
@@ -510,14 +510,6 @@ async fn run_evdev_device(
 
 fn elapsed_ms(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-const fn gesture_str(kind: GestureKind) -> &'static str {
-    match kind {
-        GestureKind::Tap => "tap",
-        GestureKind::DoubleTap => "double_tap",
-        GestureKind::Hold => "hold",
-    }
 }
 
 async fn execute_action(
@@ -620,6 +612,8 @@ fn create_virtual_keyboard() -> std::io::Result<VirtualDevice> {
 
 #[cfg(test)]
 mod tests {
+    use vremote_core::profile::GestureKind;
+
     use super::*;
 
     fn drain_batch(inotify_fd: &OwnedFd) -> io::Result<bool> {
