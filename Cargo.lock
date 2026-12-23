@@ -3914,7 +3914,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vremote-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "clap",
  "futures",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3943,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-daemon"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "bluer",
  "evdev",
@@ -3965,7 +3965,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-dbus"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "vremote-gui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
