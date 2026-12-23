@@ -27,9 +27,9 @@ impl VremoteDbusService {
         self.state.list_instances()
     }
 
-    #[allow(clippy::unused_self)]
     fn reload_config(&self) {
         info!("D-Bus ReloadConfig requested");
+        self.state.reload_config();
     }
 
     fn set_learn_mode(&self, instance_id: &str, enabled: bool) {

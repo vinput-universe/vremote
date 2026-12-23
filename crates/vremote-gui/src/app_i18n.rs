@@ -2,9 +2,8 @@
 //! Reuses `vremote_core::i18n::I18nCatalog` so GUI strings and `vinput-registry`
 //! device/button strings follow the exact same flat JSON convention.
 
-use std::path::{Path, PathBuf};
-
-use vremote_core::i18n::{I18nCatalog, normalize_locale};
+use vremote_core::i18n::I18nCatalog;
+use vremote_core::store::{LocalStore, detect_system_locale};
 
 const APP_EN_US: &str = include_str!("../i18n/en_US.json");
 const APP_ZH_CN: &str = include_str!("../i18n/zh_CN.json");
@@ -19,17 +18,11 @@ pub enum AppLocale {
 impl AppLocale {
     /// Detect initial locale from POSIX environment (`LC_ALL`, `LC_MESSAGES`, `LANG`).
     pub fn detect() -> Self {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(raw) = std::env::var(var)
-                && let Some(norm) = normalize_locale(&raw)
-            {
-                if norm.starts_with("zh") {
-                    return Self::ZhCn;
-                }
-                return Self::EnUs;
-            }
+        if detect_system_locale().is_some_and(|loc| loc.starts_with("zh")) {
+            Self::ZhCn
+        } else {
+            Self::EnUs
         }
-        Self::EnUs
     }
 
     /// Toggle between Chinese and English.
@@ -58,23 +51,19 @@ pub struct GuiI18n {
 }
 
 impl GuiI18n {
-    /// Load both app and registry catalogs for `locale`.
+    /// Load both app and registry catalogs for `locale` from default XDG directories.
     pub fn load(locale: AppLocale) -> Self {
+        Self::load_from_store(locale, &LocalStore::from_xdg())
+    }
+
+    /// Load both app and registry catalogs for `locale` from an explicit [`LocalStore`].
+    pub fn load_from_store(locale: AppLocale, store: &LocalStore) -> Self {
         let mut app = I18nCatalog::new();
         let _ = app.merge_json_str(APP_EN_US);
         if locale == AppLocale::ZhCn {
             let _ = app.merge_json_str(APP_ZH_CN);
         }
-
-        let mut registry = I18nCatalog::new();
-        let cache_i18n = registry_cache_dir().join("i18n");
-        merge_if_exists(&mut registry, &cache_i18n.join("en_US.json"));
-        if locale != AppLocale::EnUs {
-            merge_if_exists(
-                &mut registry,
-                &cache_i18n.join(format!("{}.json", locale.code())),
-            );
-        }
+        let registry = store.load_i18n_catalog(Some(locale.code()));
 
         Self {
             locale,
@@ -101,27 +90,6 @@ impl GuiI18n {
     /// Translate a button label from `vinput-registry`.
     pub fn button_label<'a>(&'a self, profile_id: &str, button_id: &'a str) -> &'a str {
         self.registry.button_label(profile_id, button_id)
-    }
-}
-
-/// Resolve `~/.local/share/vremote/registry`.
-pub fn registry_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("vremote").join("registry");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("vremote")
-        .join("registry")
-}
-
-fn merge_if_exists(catalog: &mut I18nCatalog, path: &Path) {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let _ = catalog.merge_json_str(&text);
     }
 }
 

@@ -6,9 +6,10 @@ use std::time::Duration;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use vremote_core::i18n::{I18nCatalog, normalize_locale};
+use vremote_core::i18n::I18nCatalog;
 use vremote_core::profile::Profile;
 use vremote_core::registry::{RemoteIndexItem, RemotesIndex};
+use vremote_core::store::{LocalStore, detect_system_locale};
 
 const MIRROR_PREFIXES: &[&str] = &[
     "https://raw.githubusercontent.com/vinput-universe/vinput-registry/main/",
@@ -26,28 +27,7 @@ pub struct SyncReport {
 
 /// Resolve `~/.local/share/vremote/registry` (honoring `XDG_DATA_HOME`).
 pub fn registry_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("vremote").join("registry");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("vremote")
-        .join("registry")
-}
-
-/// Resolve `~/.config/vremote` (honoring `XDG_CONFIG_HOME`).
-pub fn user_config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("vremote");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config").join("vremote")
+    LocalStore::from_xdg().registry_dir()
 }
 
 /// Sync `registry/remotes.json`, `i18n/{en_US,zh_CN}.json`, and all remote assets
@@ -127,63 +107,13 @@ async fn sync_remote_item(
 
 /// Load all cached profiles from `~/.local/share/vremote/registry`.
 pub fn load_local_profiles() -> Result<Vec<(RemoteIndexItem, Profile)>, String> {
-    let cache = registry_cache_dir();
-    let bytes = match std::fs::read(cache.join("registry/remotes.json")) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("read registry: {err}")),
-    };
-    let index = RemotesIndex::from_json(&bytes)
-        .map_err(|e| format!("cached registry: {e}. Run vremote profile sync"))?;
-    index
-        .items
-        .into_iter()
-        .map(|item| {
-            let path = cache.join(item.resource_dir()).join("profile.toml");
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let profile = item
-                .parse_profile(&text)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((item, profile))
-        })
-        .collect()
+    LocalStore::from_xdg().load_profiles()
 }
 
 /// Load the merged i18n catalog (`en_US` -> system locale -> user local override).
 pub fn load_i18n_catalog() -> I18nCatalog {
-    let mut catalog = I18nCatalog::new();
-    let cache_i18n = registry_cache_dir().join("i18n");
-    let user_i18n = user_config_dir().join("i18n");
-
-    merge_if_exists(&mut catalog, &cache_i18n.join("en_US.json"));
-
     let locale = detect_system_locale();
-    if let Some(loc) = locale.as_deref() {
-        if loc != "en_US" {
-            merge_if_exists(&mut catalog, &cache_i18n.join(format!("{loc}.json")));
-        }
-        merge_if_exists(&mut catalog, &user_i18n.join(format!("{loc}.json")));
-    }
-
-    catalog
-}
-
-fn detect_system_locale() -> Option<String> {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var)
-            && let Some(norm) = normalize_locale(&val)
-        {
-            return Some(norm);
-        }
-    }
-    None
-}
-
-fn merge_if_exists(catalog: &mut I18nCatalog, path: &Path) {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let _ = catalog.merge_json_str(&text);
-    }
+    LocalStore::from_xdg().load_i18n_catalog(locale.as_deref())
 }
 
 fn mirror_urls(rel_path: &str) -> Vec<String> {

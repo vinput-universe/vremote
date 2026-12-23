@@ -3,7 +3,6 @@
 
 mod async_fd;
 mod atvv;
-mod baseline;
 mod dbus_server;
 mod input;
 mod pipewire_mic;
@@ -13,10 +12,10 @@ mod voice_session;
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vremote_core::store::LocalStore;
 
-use crate::baseline::load_baseline_profiles;
 use crate::pipewire_mic::VirtualMicHandle;
 use crate::state::DaemonState;
 
@@ -30,10 +29,16 @@ async fn main() {
         )
         .init();
 
-    let profiles = Arc::new(load_baseline_profiles());
-    let daemon_state = Arc::new(DaemonState::new(
+    let store = LocalStore::from_xdg();
+    let (loaded_profiles, load_warnings) = store.load_profiles_lenient();
+    for msg in load_warnings {
+        warn!("{msg}");
+    }
+    let profiles = Arc::new(loaded_profiles);
+    let daemon_state = Arc::new(DaemonState::with_store(
         env!("CARGO_PKG_VERSION"),
         PIPEWIRE_NODE_NAME,
+        store,
     ));
 
     info!(

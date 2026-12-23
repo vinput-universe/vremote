@@ -1,15 +1,13 @@
 //! Thread-safe runtime state shared between BLE, evdev, PipeWire, and D-Bus.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::warn;
-use vremote_core::profile::{
-    Action, Binding, GestureKind, InstanceId, InstanceOverride, InteractionModelConfig,
-};
+use vremote_core::profile::{Action, Binding, GestureKind, InstanceId, InteractionModelConfig};
+use vremote_core::store::LocalStore;
 use vremote_dbus::{ButtonEventPayload, DaemonStatus, RemoteInstanceInfo};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -45,6 +43,7 @@ pub enum DaemonEvent {
 pub struct DaemonState {
     version: String,
     pipewire_node: String,
+    store: LocalStore,
     instances: RwLock<BTreeMap<String, RemoteInstanceInfo>>,
     binding_overrides: RwLock<BTreeMap<String, Vec<Binding>>>,
     mic_controllers: RwLock<BTreeMap<String, mpsc::Sender<MicControlCommand>>>,
@@ -56,12 +55,19 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    /// Create a fresh runtime state store.
+    /// Create a fresh runtime state store backed by default XDG directories.
+    #[cfg(test)]
     pub fn new(version: &str, pipewire_node: &str) -> Self {
+        Self::with_store(version, pipewire_node, LocalStore::from_xdg())
+    }
+
+    /// Create a fresh runtime state store backed by an explicit [`LocalStore`].
+    pub fn with_store(version: &str, pipewire_node: &str, store: LocalStore) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             version: version.to_owned(),
             pipewire_node: pipewire_node.to_owned(),
+            store,
             instances: RwLock::new(BTreeMap::new()),
             binding_overrides: RwLock::new(BTreeMap::new()),
             mic_controllers: RwLock::new(BTreeMap::new()),
@@ -139,18 +145,96 @@ impl DaemonState {
 
     /// Upsert or update a remote instance and emit `InstanceChanged` + `StatusChanged`.
     pub fn upsert_instance(&self, mut info: RemoteInstanceInfo) {
+        let loaded_override = if info.instance_id.is_empty() {
+            None
+        } else {
+            match self.store.load_instance_override(&info.instance_id) {
+                Ok(ov) => Some(ov),
+                Err(err) => {
+                    warn!("Instance settings unavailable: {err}");
+                    None
+                }
+            }
+        };
+
         if let Ok(mut map) = self.instances.write() {
+            let is_new = !map.contains_key(&info.instance_id);
             if let Some(prev) = map.get(&info.instance_id) {
                 info.evdev_grabbed = info.evdev_grabbed || prev.evdev_grabbed;
                 info.muted = prev.muted;
+                if prev.profile_overridden {
+                    info.profile_id.clone_from(&prev.profile_id);
+                    info.profile_overridden = true;
+                }
+                info.gain_db = prev.gain_db;
+            }
+            if is_new && let Some(ov) = &loaded_override {
+                if let Some(gain) = ov.gain_db {
+                    info.gain_db = f64::from(gain);
+                }
+                if let Some(pid) = &ov.profile_override
+                    && !pid.is_empty()
+                {
+                    info.profile_id.clone_from(pid);
+                    info.profile_overridden = true;
+                }
             }
             map.insert(info.instance_id.clone(), info.clone());
         }
-        if let Err(err) = self.ensure_override_loaded(&info.instance_id) {
-            warn!("Instance settings unavailable: {err}");
+        if let Some(ov) = loaded_override
+            && let Ok(mut map) = self.binding_overrides.write()
+        {
+            map.entry(info.instance_id.clone())
+                .or_insert_with(|| ov.bindings.unwrap_or_default());
         }
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(info));
         self.maybe_emit_status_change();
+    }
+
+    /// Reload local `User Override` files from disk for all known instances.
+    pub fn reload_config(&self) {
+        let instance_ids: Vec<String> = self
+            .instances
+            .read()
+            .ok()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+
+        for id in instance_ids {
+            let ov = match self.store.load_instance_override(&id) {
+                Ok(ov) => ov,
+                Err(err) => {
+                    warn!(instance_id = %id, "Failed to reload instance override: {err}");
+                    continue;
+                }
+            };
+            if let Ok(mut bmap) = self.binding_overrides.write() {
+                bmap.insert(id.clone(), ov.bindings.unwrap_or_default());
+            }
+            let updated = self.instances.write().ok().and_then(|mut imap| {
+                let info = imap.get_mut(&id)?;
+                let mut changed = false;
+                if let Some(gain) = ov.gain_db {
+                    let gain_f64 = f64::from(gain);
+                    if info.gain_db.to_bits() != gain_f64.to_bits() {
+                        info.gain_db = gain_f64;
+                        changed = true;
+                    }
+                }
+                if let Some(pid) = ov.profile_override
+                    && !pid.is_empty()
+                    && (info.profile_id != pid || !info.profile_overridden)
+                {
+                    info.profile_id = pid;
+                    info.profile_overridden = true;
+                    changed = true;
+                }
+                changed.then(|| info.clone())
+            });
+            if let Some(info) = updated {
+                let _ = self.events_tx.send(DaemonEvent::InstanceChanged(info));
+            }
+        }
     }
 
     /// Update an existing instance in place (if present) and broadcast changes.
@@ -268,8 +352,10 @@ impl DaemonState {
             .binding_overrides
             .write()
             .map_err(|_| "override lock poisoned".to_owned())?;
-        let bindings = save_instance_bindings(&instance_override_path(instance_id), update)?;
-        map.insert(instance_id.to_owned(), bindings);
+        let ov = self
+            .store
+            .update_instance_override(instance_id, |ov| update(&mut ov.bindings))?;
+        map.insert(instance_id.to_owned(), ov.bindings.unwrap_or_default());
         Ok(())
     }
 
@@ -282,7 +368,9 @@ impl DaemonState {
         {
             return Ok(());
         }
-        let loaded = load_instance_override(&instance_override_path(instance_id))?
+        let loaded = self
+            .store
+            .load_instance_override(instance_id)?
             .bindings
             .unwrap_or_default();
         let mut map = self
@@ -393,8 +481,8 @@ impl DaemonState {
         instance_id: &InstanceId,
         profile_default: InteractionModelConfig,
     ) -> InteractionModelConfig {
-        let _ = self;
-        load_instance_override(&instance_override_path(instance_id.as_str()))
+        self.store
+            .load_instance_override(instance_id.as_str())
             .ok()
             .and_then(|ov| ov.interaction_model)
             .unwrap_or(profile_default)
@@ -433,7 +521,9 @@ impl DaemonState {
             })
     }
 
-    /// Update per-instance gain in memory. Returns `false` if instance does not exist.
+    /// Update per-instance gain in memory and persist to local `User Override`.
+    /// Returns `false` if instance does not exist.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn set_instance_gain(&self, instance_id: &str, gain_db: f64) -> bool {
         let updated = {
             let Ok(mut map) = self.instances.write() else {
@@ -445,11 +535,18 @@ impl DaemonState {
             info.gain_db = gain_db;
             info.clone()
         };
+        if let Err(err) = self
+            .store
+            .update_instance_override(instance_id, |ov| ov.gain_db = Some(gain_db as f32))
+        {
+            warn!(instance_id, "Failed to persist instance gain: {err}");
+        }
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
         true
     }
 
-    /// Update per-instance profile override in memory. Returns `false` if instance does not exist.
+    /// Update per-instance profile override in memory and persist to local `User Override`.
+    /// Returns `false` if instance does not exist.
     pub fn set_instance_profile(&self, instance_id: &str, profile_id: &str) -> bool {
         let updated = {
             let Ok(mut map) = self.instances.write() else {
@@ -466,6 +563,13 @@ impl DaemonState {
             }
             info.clone()
         };
+        let persisted = (!profile_id.is_empty()).then(|| profile_id.to_owned());
+        if let Err(err) = self
+            .store
+            .update_instance_override(instance_id, |ov| ov.profile_override = persisted)
+        {
+            warn!(instance_id, "Failed to persist instance profile: {err}");
+        }
         let _ = self.events_tx.send(DaemonEvent::InstanceChanged(updated));
         true
     }
@@ -538,95 +642,96 @@ fn compute_status(active_audio: &str, learn_instance: &str) -> String {
     }
 }
 
-fn instance_override_path(instance_id: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
-        || {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".config")
-        },
-        PathBuf::from,
-    );
-    let sanitized: String = instance_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    base.join("vremote")
-        .join("instances")
-        .join(format!("{sanitized}.toml"))
-}
-
-fn load_instance_override(path: &Path) -> Result<InstanceOverride, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text)
-            .map_err(|e| format!("invalid settings {}: {}", path.display(), e.message())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(InstanceOverride::default()),
-        Err(err) => Err(format!("read {}: {err}", path.display())),
-    }
-}
-
-fn save_instance_bindings(
-    path: &Path,
-    update: impl FnOnce(&mut Option<Vec<Binding>>),
-) -> Result<Vec<Binding>, String> {
-    let mut ov = load_instance_override(path)?;
-    update(&mut ov.bindings);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
-    }
-    let body = toml::to_string_pretty(&ov).map_err(|e| format!("serialize override: {e}"))?;
-    std::fs::write(path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(ov.bindings.unwrap_or_default())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_instance(id: &str) -> RemoteInstanceInfo {
+        RemoteInstanceInfo {
+            instance_id: id.into(),
+            profile_id: "remote.generic.atvv".into(),
+            profile_overridden: false,
+            bus: "bluetooth".into(),
+            vid: "2717".into(),
+            pid: "32b8".into(),
+            version: String::new(),
+            model_number: String::new(),
+            connected: true,
+            evdev_grabbed: true,
+            active_audio: false,
+            muted: false,
+            battery: 80,
+            gain_db: 0.0,
+            protocol_version: "1.0".into(),
+            interaction_model: "hold_to_talk".into(),
+            supports_toggle_capture: false,
+        }
+    }
+
     #[test]
-    fn editing_and_resetting_unversioned_bindings_preserves_other_settings() -> Result<(), String> {
+    fn public_interface_persists_bindings_gain_profile_and_reloads() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let path = dir.path().join("test.toml");
-        let original = r#"gain_db = 1.0
-[[bindings]]
-on = "menu"
-gesture = "tap"
-action = { type = "key", keys = ["KEY_RIGHTSHIFT"] }
-"#;
-        std::fs::write(&path, original).map_err(|e| e.to_string())?;
-        let loaded = load_instance_override(&path)?;
-        assert!(matches!(loaded.bindings.as_deref(), Some([_])));
+        let store = LocalStore::new(dir.path().join("data"), dir.path().join("config"));
+        let state = DaemonState::with_store("test", "vremote", store.clone());
+        let id = "bluetooth:2717:32b8:aa:bb:cc";
+        state.upsert_instance(sample_instance(id));
+
+        assert!(state.set_instance_gain(id, 3.0));
+        assert!(state.set_instance_profile(id, "remote.xiaomi.rc001_ms"));
+        state.set_binding_override(
+            id,
+            Binding {
+                on: "menu".into(),
+                gesture: GestureKind::Tap,
+                action: Action::Key {
+                    keys: vec!["KEY_RIGHTSHIFT".into()],
+                },
+            },
+        )?;
+
+        // Fresh DaemonState pointing at the same store loads persisted gain, profile, and bindings.
+        let restarted = DaemonState::with_store("test", "vremote", store.clone());
+        restarted.upsert_instance(sample_instance(id));
+        let inst = restarted.list_instances().into_iter().next();
+        assert_eq!(inst.as_ref().map(|i| i.gain_db), Some(3.0));
         assert_eq!(
-            std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
-            original
+            inst.as_ref().map(|i| i.profile_id.as_str()),
+            Some("remote.xiaomi.rc001_ms")
         );
-        let edited = save_instance_bindings(&path, |bindings| {
-            if let Some(first) = bindings.as_mut().and_then(|items| items.first_mut()) {
-                first.action = Action::None;
-            }
-        })?;
-        assert_eq!(edited.first().map(|b| &b.action), Some(&Action::None));
-        assert_eq!(load_instance_override(&path)?.bindings, Some(edited));
-        save_instance_bindings(&path, |bindings| *bindings = None)?;
-        let reset = load_instance_override(&path)?;
-        assert_eq!(reset.gain_db, Some(1.0));
-        assert_eq!(reset.bindings, None);
+        assert_eq!(inst.as_ref().map(|i| i.profile_overridden), Some(true));
+        assert_eq!(restarted.get_binding_overrides(id)?.len(), 1);
+
+        // Resetting bindings preserves persisted gain and profile_override.
+        restarted.reset_binding_overrides(id)?;
+        let reloaded = store.load_instance_override(id)?;
+        assert_eq!(reloaded.gain_db, Some(3.0));
+        assert_eq!(
+            reloaded.profile_override.as_deref(),
+            Some("remote.xiaomi.rc001_ms")
+        );
+        assert_eq!(reloaded.bindings, None);
+
+        // External disk edit is picked up by reload_config().
+        store.update_instance_override(id, |ov| ov.gain_db = Some(6.0))?;
+        restarted.reload_config();
+        let after_reload = restarted.list_instances().into_iter().next();
+        assert_eq!(after_reload.as_ref().map(|i| i.gain_db), Some(6.0));
         Ok(())
     }
 
     #[test]
-    fn malformed_toml_is_not_overwritten() -> Result<(), String> {
+    fn malformed_toml_is_not_overwritten_by_binding_reset() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let path = dir.path().join("test.toml");
+        let store = LocalStore::new(dir.path().join("data"), dir.path().join("config"));
+        let id = "bluetooth:2717:32b8:bad";
+        let path = store.instance_override_path(id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         std::fs::write(&path, "invalid").map_err(|e| e.to_string())?;
-        assert!(save_instance_bindings(&path, |bindings| *bindings = None).is_err());
+
+        let state = DaemonState::with_store("test", "vremote", store);
+        assert!(state.reset_binding_overrides(id).is_err());
         assert_eq!(
             std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
             "invalid"

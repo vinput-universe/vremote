@@ -271,8 +271,12 @@ impl InstanceId {
 
     /// Filesystem-safe filename stem for `~/.config/vremote/instances/<stem>.toml`.
     pub fn sanitized_filename(&self) -> String {
-        self.0
-            .chars()
+        Self::sanitize_id(&self.0)
+    }
+
+    /// Sanitize any raw instance ID string into a filesystem-safe filename stem.
+    pub fn sanitize_id(raw: &str) -> String {
+        raw.chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                     c

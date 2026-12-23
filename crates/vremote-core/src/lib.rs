@@ -9,6 +9,7 @@ pub mod profile;
 pub mod protocol;
 pub mod registry;
 mod schema;
+pub mod store;
 pub mod udev;
 
 pub use error::CoreError;

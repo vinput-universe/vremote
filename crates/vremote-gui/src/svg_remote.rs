@@ -2,7 +2,6 @@
 //! and pre-renders exact vector silhouettes + pixel-accurate hit masks for every `btn-<id>`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use resvg::tiny_skia::{
@@ -164,10 +163,8 @@ pub struct RemoteLayout {
 }
 
 impl RemoteLayout {
-    pub fn load(path: &Path) -> Option<Self> {
-        Some(Self {
-            svg: std::fs::read_to_string(path).ok()?,
-        })
+    pub const fn from_svg(svg: String) -> Self {
+        Self { svg }
     }
 
     pub fn svg(&self) -> &str {

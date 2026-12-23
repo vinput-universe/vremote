@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vremote_core::profile::{Action, Binding, GestureKind, MicActionOp, Profile};
-use vremote_core::registry::RemotesIndex;
+use vremote_core::store::LocalStore;
 use vremote_dbus::RemoteInstanceInfo;
 
-use crate::app_i18n::{AppLocale, GuiI18n, registry_cache_dir};
+use crate::app_i18n::{AppLocale, GuiI18n};
 use crate::dbus_bridge::{GuiBackendEvent, GuiCommand};
 use crate::keymap::format_evdev_keys;
 use crate::raw_key_capture::CaptureUpdate;
@@ -154,23 +154,17 @@ pub struct CachedLibrary {
 
 impl CachedLibrary {
     pub fn load() -> Result<Self, String> {
-        let cache = registry_cache_dir();
-        let bytes = match std::fs::read(cache.join("registry/remotes.json")) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err.to_string()),
-        };
-        let index = RemotesIndex::from_json(&bytes).map_err(|err| err.to_string())?;
+        Self::load_from_store(&LocalStore::from_xdg())
+    }
+
+    pub fn load_from_store(store: &LocalStore) -> Result<Self, String> {
+        let items = store.load_profiles()?;
         let mut library = Self::default();
-        for item in index.items {
-            let dir = cache.join(item.resource_dir());
-            let text =
-                std::fs::read_to_string(dir.join("profile.toml")).map_err(|e| e.to_string())?;
-            let profile = item
-                .parse_profile(&text)
-                .map_err(|e| format!("{}: {e}", item.id))?;
-            if let Some(layout) = RemoteLayout::load(&dir.join("layout.svg")) {
-                library.layouts.insert(item.id.clone(), layout);
+        for (item, profile) in items {
+            if let Some(svg) = store.load_layout_svg(&item) {
+                library
+                    .layouts
+                    .insert(item.id.clone(), RemoteLayout::from_svg(svg));
             }
             library.versions.insert(item.id.clone(), item.version);
             library.profiles.insert(item.id, profile);
