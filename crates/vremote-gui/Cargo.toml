@@ -10,22 +10,23 @@ name = "vremote-gui"
 path = "src/main.rs"
 
 [dependencies]
+accesskit.workspace = true
+accesskit_winit.workspace = true
 evdev.workspace = true
+fontconfig.workspace = true
+freetype-rs.workspace = true
 futures.workspace = true
-gpui.workspace = true
-gpui_platform.workspace = true
-image.workspace = true
 resvg.workspace = true
 rustix = { version = "1", features = ["event"] }
-serde.workspace = true
 serde_json.workspace = true
-smallvec.workspace = true
+softbuffer.workspace = true
 tokio.workspace = true
 vremote-core.workspace = true
 vremote-dbus.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+winit.workspace = true
 x11rb = "0.13"
 zbus.workspace = true
 

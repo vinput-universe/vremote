@@ -4,7 +4,7 @@
 
 # vremote
 
-**面向 Linux 生态的多设备语音遥控器后台服务、常驻 PipeWire 虚拟麦克风、CLI 与原生 GPUI 图形配置器**
+**面向 Linux 生态的多设备语音遥控器后台服务、常驻 PipeWire 虚拟麦克风、CLI 与原生图形配置器**
 
 [![License](https://img.shields.io/github/license/vinput-universe/vremote)](LICENSE)
 [![CI](https://github.com/vinput-universe/vremote/actions/workflows/ci.yml/badge.svg)](https://github.com/vinput-universe/vremote/actions/workflows/ci.yml)
@@ -25,7 +25,7 @@
 - **ATVV v0.4 & v1.0 蓝牙语音解码** — 原生 BlueZ GATT 监听、IMA-ADPCM 实时解码（支持 8 kHz 升采样与 16 kHz 原生）、单设备增益调节与多设备独占仲裁。
 - **可编程按键手势与原始键码映射** — `evdev` 独占接管，支持单击、双击、长按与组合键，通过 `/dev/uinput` 发送任意键盘快捷键、执行系统命令或控制麦克风。
 - **无需加入 `input` 用户组** — 根据同步的设备库生成严格的白名单 `udev TAG+="uaccess"` 规则（`vremote udev generate`），绝不将电脑主键盘暴露给普通用户权限。
-- **原生 GPUI 极简配置器（`vremote-gui`）** — Rust + GPUI 原生渲染，按真实 SVG 矢量轮廓精准点击与高亮；内置 Wayland（`zwlr_layer_shell_v1` / `wl_keyboard`）与 X11（`x11rb`）原生原始 `evdev` 键码录制，天然区分左/右 `Shift`、`Alt`、`Ctrl`、`Super`，录发同层完全对齐。
+- **原生极简图形配置器（`vremote-gui`）** — 纯 Rust CPU 自绘（`winit` + `softbuffer` + `resvg` + `freetype`/`fontconfig` + `AccessKit`），零 GPU 驱动依赖且空闲零重绘，按真实 SVG 矢量轮廓精准点击与高亮；内置 Wayland（`zwlr_layer_shell_v1` / `wl_keyboard`）与 X11（`x11rb`）原生原始 `evdev` 键码录制，天然区分左/右 `Shift`、`Alt`、`Ctrl`、`Super`，录发同层完全对齐。
 - **可选联动 `vinput`** — 单个布尔开关（`vinput_sync`，也可绑定到遥控器任意按键随时在「纯麦克风」与「语音打字」间切换），通过 `org.vinput.Daemon.TranscribeStream` 零中转直传 16 kHz PCM 上屏。
 - **云端设备库** — 设备 Profile、矢量 SVG 与多语言词条托管在 [`vinput-universe/vinput-registry`](https://github.com/vinput-universe/vinput-registry)，内置多镜像回退与 SHA-256 校验。
 
@@ -37,7 +37,7 @@
 | `vremote-dbus` | Session D-Bus 契约定义（`org.vremote.Daemon` / `/org/vremote/Daemon`） |
 | `vremote-daemon` | 后台常驻服务：BlueZ ATVV、PipeWire 虚拟麦、`evdev`/`uinput`、D-Bus 服务、本地覆盖持久化 |
 | `vremote`（`vremote-cli`） | 命令行工具：状态查询、设备控制、同步上游设备库、生成/安装 udev 规则 |
-| `vremote-gui` | 原生 GPUI 图形配置器（支持 Wayland 与 X11） |
+| `vremote-gui` | 原生图形配置器（支持 Wayland 与 X11，纯 CPU 自绘） |
 
 ## 安装
 
@@ -67,7 +67,7 @@ sudo apt install ./vremote_*.deb
 
 ### 从源码构建
 
-需要 Rust >= 1.95（通过 `mise.toml` 管理）以及 Linux 开发库（`pipewire`、`dbus`、`wayland`、`xcb`、`xkbcommon`、`xkbcommon-x11`、`fontconfig`、`clang`）。
+需要 Rust >= 1.95（通过 `mise.toml` 管理）以及 Linux 开发库（`pipewire`、`dbus`、`wayland`、`xcb`、`xkbcommon`、`xkbcommon-x11`、`fontconfig`、`freetype2`、`clang`）。
 
 ```bash
 git clone https://github.com/vinput-universe/vremote.git

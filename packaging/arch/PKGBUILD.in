@@ -2,11 +2,11 @@
 pkgname=vremote
 pkgver=@VREMOTE_VERSION@
 pkgrel=1
-pkgdesc='Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and native GPUI configurator'
+pkgdesc='Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and native visual configurator'
 arch=('x86_64' 'aarch64')
 url='https://github.com/vinput-universe/vremote'
 license=('GPL-3.0-or-later')
-depends=('bluez' 'dbus' 'pipewire' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libxcb' 'fontconfig')
+depends=('bluez' 'dbus' 'pipewire' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libxcb' 'fontconfig' 'freetype2')
 makedepends=('cargo' 'clang' 'pkgconf')
 # Rust's LLD cannot link ring's C objects built with GCC LTO.
 options=('!lto')

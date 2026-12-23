@@ -1,17 +1,14 @@
-//! `usvg` + `resvg` loader that rasterizes `layout.svg` into a `HiDPI` `gpui::RenderImage`
+//! `usvg` + `resvg` loader that rasterizes `layout.svg` into a `HiDPI` `tiny-skia` `Pixmap`
 //! and pre-renders exact vector silhouettes + pixel-accurate hit masks for every `btn-<id>`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use gpui::RenderImage;
-use image::{Frame, RgbaImage};
 use resvg::tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, Pixmap, Stroke, Transform,
 };
 use resvg::usvg::{Node, Options, Tree};
-use smallvec::smallvec;
 
 const RENDER_SCALE: f32 = 2.0;
 const OVERLAY_PAD_SVG: f32 = 4.0;
@@ -28,13 +25,14 @@ pub struct NormalizedRect {
 /// Vector geometry, lazily rendered highlight layers, and exact hit-test mask for one `btn-<id>`.
 #[derive(Clone)]
 pub struct RenderedButtonShape {
-    /// Padded normalized rect where the highlight image should be placed.
+    /// Padded normalized rect where the highlight pixmap should be placed.
     pub rect: NormalizedRect,
     overlay_origin: (f32, f32),
     overlay_size: (f32, f32),
     paths: Vec<(SkiaPath, Transform)>,
-    selected_image: OnceLock<Option<Arc<RenderImage>>>,
-    pressed_image: OnceLock<Option<Arc<RenderImage>>>,
+    hover_image: OnceLock<Option<Arc<Pixmap>>>,
+    selected_image: OnceLock<Option<Arc<Pixmap>>>,
+    pressed_image: OnceLock<Option<Arc<Pixmap>>>,
     /// Tight 1x SVG-unit alpha mask for exact point-in-shape hit testing.
     mask_x: f32,
     mask_y: f32,
@@ -54,8 +52,25 @@ impl std::fmt::Debug for RenderedButtonShape {
 }
 
 impl RenderedButtonShape {
+    /// Subtle vector silhouette highlight when hovered, built on first use.
+    pub fn hover_image(&self) -> Option<Arc<Pixmap>> {
+        self.hover_image
+            .get_or_init(|| {
+                render_highlight_overlay(
+                    &self.paths,
+                    self.overlay_origin.0,
+                    self.overlay_origin.1,
+                    self.overlay_size.0,
+                    self.overlay_size.1,
+                    Color::from_rgba8(0x38, 0xbd, 0xf8, 0x1e),
+                    Color::from_rgba8(0x38, 0xbd, 0xf8, 0x80),
+                )
+            })
+            .clone()
+    }
+
     /// Exact vector silhouette highlight when selected (sky blue), built on first use.
-    pub fn selected_image(&self) -> Option<Arc<RenderImage>> {
+    pub fn selected_image(&self) -> Option<Arc<Pixmap>> {
         self.selected_image
             .get_or_init(|| {
                 render_highlight_overlay(
@@ -72,7 +87,7 @@ impl RenderedButtonShape {
     }
 
     /// Exact vector silhouette highlight when physically pressed (emerald green), built on first use.
-    pub fn pressed_image(&self) -> Option<Arc<RenderImage>> {
+    pub fn pressed_image(&self) -> Option<Arc<Pixmap>> {
         self.pressed_image
             .get_or_init(|| {
                 render_highlight_overlay(
@@ -106,10 +121,10 @@ impl RenderedButtonShape {
     }
 }
 
-/// Parsed & rasterized remote hardware layout ready for GPUI rendering.
+/// Parsed & rasterized remote hardware layout ready for CPU compositing.
 #[derive(Clone)]
 pub struct RenderedRemoteLayout {
-    pub image: Arc<RenderImage>,
+    pub image: Arc<Pixmap>,
     pub svg_w: f32,
     pub svg_h: f32,
     pub aspect_ratio: f32,
@@ -128,6 +143,9 @@ impl std::fmt::Debug for RenderedRemoteLayout {
 impl RenderedRemoteLayout {
     /// Hit-test a normalized canvas coordinate `(nx, ny)` in `0.0..=1.0` against exact vector masks.
     pub fn hit_test(&self, nx: f32, ny: f32) -> Option<&str> {
+        if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+            return None;
+        }
         let sx = nx * self.svg_w;
         let sy = ny * self.svg_h;
         for (id, shape) in &self.buttons {
@@ -194,10 +212,8 @@ pub fn parse_and_render_svg(svg_text: &str) -> Option<RenderedRemoteLayout> {
         &mut pixmap.as_mut(),
     );
 
-    let render_image = pixmap_to_render_image(pixmap)?;
-
     Some(RenderedRemoteLayout {
-        image: render_image,
+        image: Arc::new(pixmap),
         svg_w,
         svg_h,
         aspect_ratio: svg_w / svg_h,
@@ -292,6 +308,7 @@ fn build_button_shape(node: &Node, svg_w: f32, svg_h: f32) -> Option<RenderedBut
         overlay_origin: (left, top),
         overlay_size: (pad_w, pad_h),
         paths,
+        hover_image: OnceLock::new(),
         selected_image: OnceLock::new(),
         pressed_image: OnceLock::new(),
         mask_x,
@@ -311,7 +328,7 @@ fn render_highlight_overlay(
     height: f32,
     fill_color: Color,
     stroke_color: Color,
-) -> Option<Arc<RenderImage>> {
+) -> Option<Arc<Pixmap>> {
     let px_w = (width * RENDER_SCALE).ceil().max(1.0) as u32;
     let px_h = (height * RENDER_SCALE).ceil().max(1.0) as u32;
     let mut pixmap = Pixmap::new(px_w, px_h)?;
@@ -343,26 +360,7 @@ fn render_highlight_overlay(
         pixmap.stroke_path(path, &stroke_paint, &stroke, local_ts, None);
     }
 
-    pixmap_to_render_image(pixmap)
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn pixmap_to_render_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
-    let px_w = pixmap.width();
-    let px_h = pixmap.height();
-    let mut bgra = pixmap.take();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a > 0 && a < 255 {
-            let af = f32::from(a) / 255.0;
-            px[0] = (f32::from(px[0]) / af).min(255.0) as u8;
-            px[1] = (f32::from(px[1]) / af).min(255.0) as u8;
-            px[2] = (f32::from(px[2]) / af).min(255.0) as u8;
-        }
-        px.swap(0, 2);
-    }
-    let img = RgbaImage::from_raw(px_w, px_h, bgra)?;
-    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+    Some(Arc::new(pixmap))
 }
 
 #[cfg(test)]
@@ -388,11 +386,24 @@ mod tests {
         let second = shape.selected_image();
         assert!(matches!((&first, &second), (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
         assert!(shape.pressed_image().is_some());
+        assert!(shape.hover_image().is_some());
     }
 
     #[test]
     fn invalid_svg_has_no_layout() {
         assert!(parse_and_render_svg("invalid").is_none());
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_normalized_coordinates() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect id="btn-ok" x="0" y="0" width="10" height="10"/></svg>"#;
+        let Some(layout) = parse_and_render_svg(svg) else {
+            return;
+        };
+        assert_eq!(layout.hit_test(-0.1, 0.5), None);
+        assert_eq!(layout.hit_test(1.1, 0.5), None);
+        assert_eq!(layout.hit_test(0.5, -0.1), None);
+        assert_eq!(layout.hit_test(0.5, 1.1), None);
     }
 
     #[test]

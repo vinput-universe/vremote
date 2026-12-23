@@ -1,10 +1,10 @@
 # Coding Standards
 
-Tailored for `vremote` (Rust 2024 workspace + PipeWire + BlueZ + evdev/uinput + GPUI).
+Tailored for `vremote` (Rust 2024 workspace + PipeWire + BlueZ + evdev/uinput + native CPU GUI).
 
 ## 1. Crate & Dependency Discipline
 
-- Keep `vremote-core` **pure and unit-testable without hardware**: no BlueZ, PipeWire, `evdev`, or GPUI dependencies.
+- Keep `vremote-core` **pure and unit-testable without hardware**: no BlueZ, PipeWire, `evdev`, or GUI windowing/rendering dependencies.
 - Keep `vremote-dbus` **contract-only**: D-Bus types, signals, and proxy/interface traits shared by daemon, CLI, and GUI.
 - Business logic (profile matching, i18n fallback, gesture FSM, ADPCM decoding, udev rendering) belongs in `core`, not inside daemon event loops or GUI views.
 

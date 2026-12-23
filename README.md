@@ -4,7 +4,7 @@
 
 # vremote
 
-**General-purpose Linux voice remote daemon, persistent PipeWire virtual microphone, CLI, and native GPUI visual configurator**
+**General-purpose Linux voice remote daemon, persistent PipeWire virtual microphone, CLI, and native visual configurator**
 
 [![License](https://img.shields.io/github/license/vinput-universe/vremote)](LICENSE)
 [![CI](https://github.com/vinput-universe/vremote/actions/workflows/ci.yml/badge.svg)](https://github.com/vinput-universe/vremote/actions/workflows/ci.yml)
@@ -25,7 +25,7 @@ Most Bluetooth and USB voice remotes (such as Xiaomi Mi Bluetooth Voice Remote 2
 - **ATVV v0.4 & v1.0 BLE Voice Decoding** — native BlueZ GATT streaming, IMA-ADPCM decoding (8 kHz upsampling & 16 kHz native), per-device gain, and multi-device arbitration.
 - **Programmable Gestures & Raw Key Remapping** — exclusive `evdev` capture with single tap, double tap, hold, and chords; outputs standard Linux keys via `/dev/uinput`, shell commands, or microphone actions.
 - **Zero `input` Group Required** — strict per-device `udev TAG+="uaccess"` whitelist generated from synced profiles (`vremote udev generate`), never exposing your keyboard to unprivileged users.
-- **Native GPUI Visual Configurator (`vremote-gui`)** — GPU-accelerated Rust UI with vector-exact SVG button silhouettes, real-time button/audio feedback, native Wayland (`zwlr_layer_shell_v1` / `wl_keyboard`) & X11 (`x11rb`) raw `evdev` keycode capture, and built-in profile library sync.
+- **Native Visual Configurator (`vremote-gui`)** — lightweight CPU-rendered Rust UI (`winit` + `softbuffer` + `resvg` + `freetype`/`fontconfig` + `AccessKit`) with vector-exact SVG button silhouettes, real-time button/audio feedback, native Wayland (`zwlr_layer_shell_v1` / `wl_keyboard`) & X11 (`x11rb`) raw `evdev` keycode capture, and built-in profile library sync.
 - **Optional `vinput` Linkage** — a single toggle (`vinput_sync`, also bindable to any remote button) streams decoded 16 kHz PCM directly to `org.vinput.Daemon.TranscribeStream` for zero-hop voice typing.
 - **Cloud Device Registry** — device profiles, vector SVGs, and i18n catalogs are maintained upstream in [`vinput-universe/vinput-registry`](https://github.com/vinput-universe/vinput-registry) with multi-mirror fallback and SHA-256 verification.
 
@@ -37,7 +37,7 @@ Most Bluetooth and USB voice remotes (such as Xiaomi Mi Bluetooth Voice Remote 2
 | `vremote-dbus` | Typed Session D-Bus contract (`org.vremote.Daemon` / `/org/vremote/Daemon`) |
 | `vremote-daemon` | Background service: BlueZ ATVV, PipeWire virtual mic, `evdev`/`uinput`, D-Bus server, local override persistence |
 | `vremote` (`vremote-cli`) | Command-line tool for daemon status, device control, registry sync, and udev rule generation |
-| `vremote-gui` | Native GPUI visual configurator (Wayland & X11) |
+| `vremote-gui` | Native visual configurator (Wayland & X11, CPU-rendered) |
 
 ## Installation
 
@@ -67,7 +67,7 @@ sudo apt install ./vremote_*.deb
 
 ### Build from Source
 
-Requires Rust >= 1.95 (managed via `mise.toml`) and Linux development headers (`pipewire`, `dbus`, `wayland`, `xcb`, `xkbcommon`, `xkbcommon-x11`, `fontconfig`, `clang`).
+Requires Rust >= 1.95 (managed via `mise.toml`) and Linux development headers (`pipewire`, `dbus`, `wayland`, `xcb`, `xkbcommon`, `xkbcommon-x11`, `fontconfig`, `freetype2`, `clang`).
 
 ```bash
 git clone https://github.com/vinput-universe/vremote.git

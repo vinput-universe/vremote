@@ -1,7 +1,7 @@
 Name:           vremote
 Version:        @VREMOTE_VERSION@
 Release:        1%{?dist}
-Summary:        Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and GPUI configurator
+Summary:        Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and native visual configurator
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/vinput-universe/vremote
@@ -12,6 +12,7 @@ BuildRequires:  rust >= 1.95
 BuildRequires:  clang-devel
 BuildRequires:  dbus-devel
 BuildRequires:  fontconfig-devel
+BuildRequires:  freetype-devel
 BuildRequires:  libxcb-devel
 BuildRequires:  libxkbcommon-devel
 BuildRequires:  libxkbcommon-x11-devel
@@ -22,11 +23,12 @@ BuildRequires:  wayland-devel
 Requires:       bluez
 Requires:       dbus
 Requires:       pipewire
+Requires:       freetype
 Requires:       libxkbcommon-x11
 
 %description
 vremote is a general-purpose Linux daemon, persistent PipeWire virtual
-microphone, CLI, and native GPUI visual configurator for Bluetooth (ATVV)
+microphone, CLI, and native visual configurator for Bluetooth (ATVV)
 and USB voice remotes.
 
 %prep

@@ -27,7 +27,7 @@ use x11rb::protocol::xproto::{
     ConnectionExt as X11Ext, CreateWindowAux, EventMask, GrabMode, WindowClass,
 };
 
-/// Live updates streamed from the native key-capture thread to GPUI.
+/// Live updates streamed from the native key-capture thread to the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureUpdate {
     /// Currently held modifier `KEY_*` names while waiting for a main key or release.
@@ -51,8 +51,19 @@ impl std::fmt::Debug for CaptureSession {
 }
 
 impl CaptureSession {
+    #[allow(dead_code)]
     pub async fn next_update(&mut self) -> CaptureUpdate {
         self.rx.recv().await.unwrap_or(CaptureUpdate::Cancelled)
+    }
+
+    /// Blocking receive for bridging into a non-async event loop thread.
+    pub fn blocking_next_update(&mut self) -> CaptureUpdate {
+        self.rx.blocking_recv().unwrap_or(CaptureUpdate::Cancelled)
+    }
+
+    /// Return a cloneable cancellation flag for aborting an in-flight capture.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Request cancellation of the active capture session.

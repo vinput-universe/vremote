@@ -150,7 +150,8 @@ jobs:
             libxkbcommon-x11-dev \
             libwayland-dev \
             libxcb1-dev \
-            libfontconfig1-dev
+            libfontconfig1-dev \
+            libfreetype-dev
 
       - name: Setup mise and Rust toolchain
         uses: jdx/mise-action@v5
@@ -203,7 +204,8 @@ jobs:
             libxkbcommon-x11-dev \
             libwayland-dev \
             libxcb1-dev \
-            libfontconfig1-dev
+            libfontconfig1-dev \
+            libfreetype-dev
 
       - name: Setup mise and Rust toolchain
         uses: jdx/mise-action@v5
@@ -236,8 +238,8 @@ jobs:
           Priority: optional
           Architecture: ${arch}
           Maintainer: xifan233 <xifan2333@gmail.com>
-          Depends: bluez, dbus, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libfontconfig1
-          Description: Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and GPUI configurator
+          Depends: bluez, dbus, libpipewire-0.3-0t64 | libpipewire-0.3-0, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libfontconfig1, libfreetype6
+          Description: Multi-device Linux voice remote daemon, PipeWire virtual mic, CLI, and native visual configurator
           EOF
 
           dpkg-deb --build --root-owner-group "${pkg_dir}" "dist/vremote_${version}_${arch}.deb"
@@ -274,6 +276,7 @@ jobs:
             clang-devel \
             dbus-devel \
             fontconfig-devel \
+            freetype-devel \
             libxcb-devel \
             libxkbcommon-devel \
             libxkbcommon-x11-devel \
@@ -324,7 +327,7 @@ jobs:
 
       - name: Build Arch Linux package
         run: |
-          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus bluez libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig
+          pacman -Syu --noconfirm rust cargo clang pkgconf pipewire dbus bluez libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig freetype2
           useradd -m builder
           mkdir -p /tmp/arch-build
           version="${{ needs.prepare.outputs.version }}"

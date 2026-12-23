@@ -1,5 +1,5 @@
 //! Background Tokio thread bridging `org.vremote.Daemon` Session D-Bus events
-//! and commands with the GPUI main thread.
+//! and commands with the GUI main thread.
 
 use std::thread;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use zbus::Connection;
 
 use crate::service::{ServiceAction, ServiceStatus};
 
-/// Events pushed from D-Bus to the GPUI view.
+/// Events pushed from D-Bus to the GUI view.
 #[derive(Debug, Clone)]
 pub enum GuiBackendEvent {
     Snapshot {
@@ -36,7 +36,7 @@ pub enum GuiBackendEvent {
     BindingError(String),
 }
 
-/// Commands sent from GPUI user interactions to `org.vremote.Daemon`.
+/// Commands sent from GUI user interactions to `org.vremote.Daemon`.
 #[derive(Debug, Clone)]
 pub enum GuiCommand {
     InstanceGain {
@@ -60,7 +60,7 @@ pub enum GuiCommand {
     SyncRegistry,
 }
 
-/// Handle held by the GPUI root view to dispatch commands.
+/// Handle held by the GUI root app to dispatch commands.
 pub struct DbusBridge {
     cmd_tx: mpsc::UnboundedSender<GuiCommand>,
     service_tx: mpsc::UnboundedSender<ServiceAction>,

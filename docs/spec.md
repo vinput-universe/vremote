@@ -1,7 +1,7 @@
 # `vremote` 协议与架构规范
 
 > 定位：面向 Linux 桌面的**多设备语音遥控器驱动、常驻统一 PipeWire 虚拟麦克风与可视化按键手势配置器**。
-> 技术栈：**全栈 Rust**（Daemon：`bluer` + `pipewire-rs` + `evdev`/`uinput` + `zbus`；GUI：**GPUI** + `usvg`）。
+> 技术栈：**全栈 Rust**（Daemon：`bluer` + `pipewire-rs` + `evdev`/`uinput` + `zbus`；GUI：`winit` + `softbuffer` + `resvg`/`tiny-skia` + `freetype-rs`/`fontconfig` + `accesskit`）。
 > 安全底线：**零 WebView、零 Python、零 `input` 用户组**（仅通过精准 `udev TAG+="uaccess"` 放行白名单遥控器）。
 
 ---
@@ -144,7 +144,7 @@ vinput-universe/vinput-registry/
 - **设备标题查找**：`<profile_id>.title` → `<profile_id>`。
 - **按键标签查找**：`<profile_id>.button.<button_id>` → `remote.button.<button_id>` → `<button_id>`（通用按键统一归入 `remote.button.*` 命名空间，不污染 `vinput-registry` 顶层键空间）。
 - **CI 门禁**：校验所有 `<locale>.json` 与 `en_US.json` 键集合完全同步（0 缺失、0 废弃），且每个 `profile.toml` 的 `<profile_id>.title`、`<profile_id>.description` 及非标准按键 `id` 均存在有效翻译键。
-- **GUI 自身界面**：GPUI 界面文案使用独立的 `app_i18n/<locale>.json`（同样走 `en_US` → 系统 locale 回退），并与上游设备库 i18n 共享同一套 locale 检测逻辑。
+- **GUI 自身界面**：GUI 界面文案使用独立的 `app_i18n/<locale>.json`（同样走 `en_US` → 系统 locale 回退），并与上游设备库 i18n 共享同一套 locale 检测逻辑。
 
 ---
 
@@ -295,13 +295,13 @@ action = { type = "key", keys = ["KEY_LEFTALT", "KEY_TAB"] }
 
 ## 5. 交互式 SVG 布局协议（`layout.svg`）
 
-- 必须声明显式 `viewBox="0 0 W H"`；禁止 `<script>`、`<foreignObject>`、外部 `<image>`、SMIL `<animate>` 及内嵌多语言 `<text>`（图标纯 `<path>`，文字标签统一由 GPUI 按 i18n 渲染，避免 SVG 绑定单一语言或字体缺失）。
+- 必须声明显式 `viewBox="0 0 W H"`；禁止 `<script>`、`<foreignObject>`、外部 `<image>`、SMIL `<animate>` 及内嵌多语言 `<text>`（图标纯 `<path>`，文字标签统一由 GUI 按 i18n 渲染，避免 SVG 绑定单一语言或字体缺失）。
 - 约定语义 `id`：
   - `body`：机身底座
   - `btn-<button_id>`：与 `profile.toml` 的 `[[input.buttons]].id` 严格一一对应（CI 强校验）
   - `mic-hole`（可选）：声波脉冲动画原点
   - `led-status`（可选）：连接 / 录音 / 低电量状态指示灯
-- **GPUI 渲染管线**：通过 `usvg` 解析单张 `layout.svg`，剥离 `body` 底图并提取每个 `btn-*` 的精确包围盒与路径，在 GPUI 中构建独立交互元素与 120 FPS 按压 / 发光 / 声波动画。
+- **GUI 渲染管线**：通过 `resvg`/`usvg` 解析单张 `layout.svg`，在后台线程光栅化 `body` 底图并提取每个 `btn-*` 的精确 1x 命中蒙版与矢量轮廓；选中/悬停/按压高亮按需懒渲染并经 `tiny-skia` + `softbuffer` 提交，零 GPU 驱动依赖且空闲零重绘。
 
 ---
 
@@ -337,6 +337,6 @@ KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinpu
 | Method | `SetAudioLevelListener(unique_name)` | GUI 按自身唯一总线名订阅录音电平；对端断开时 Daemon 自动回收订阅 |
 | Method | `GetInstanceBindings / SetInstanceBinding / ResetInstanceBindings` | 查询、保存与重置实例级按键手势覆盖配置 |
 | Signal | `InstanceChanged(info)` | 多设备连接、休眠、切换、协商能力、静音与电量实时同步 |
-| Signal | `ButtonEvent(event)` | 实时按键与手势事件，驱动 GPUI 对应设备 SVG 高亮按压动画 |
+| Signal | `ButtonEvent(event)` | 实时按键与手势事件，驱动 GUI 对应设备 SVG 高亮按压反馈 |
 | Signal | `AudioLevel(instance_id, active, rms_db)` | 录音期间按需约 15Hz 推送电平给已注册监听者，停麦时推送一次 `active=false` |
 | Signal | `VinputSyncChanged(enabled)` | `vinput_sync` 状态变化时实时同步到 GUI |
