@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, InputEvent, KeyCode};
 use rustix::fs::inotify;
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
@@ -20,11 +21,10 @@ use tracing::{debug, info, warn};
 use vremote_core::gesture::{GestureEvent, GestureFsm, GestureTiming};
 use vremote_core::profile::{
     Action, Binding, BusType, DeviceFingerprint, GestureKind, InstanceId, MicActionOp, Profile,
-    select_best_profile,
+    select_best_evdev_profile,
 };
 use vremote_dbus::ButtonEventPayload;
 
-use crate::async_fd::register_readable;
 use crate::state::DaemonState;
 
 const INPUT_DIR: &str = "/dev/input";
@@ -32,6 +32,14 @@ const WATCH_RETRY_MIN: Duration = Duration::from_millis(200);
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(5);
 
 type InputWatcher = AsyncFd<OwnedFd>;
+
+#[allow(unsafe_code)]
+fn register_readable(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: `OwnedFd` uniquely owns a valid open descriptor and keeps it open
+    // for the entire lifetime of the returned `AsyncFd`, which takes ownership
+    // and always observes that same descriptor.
+    Ok(unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?)
+}
 
 fn create_input_watcher() -> io::Result<InputWatcher> {
     let inotify_fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
@@ -294,20 +302,7 @@ fn match_evdev_device(dev: &Device, profiles: &[Profile]) -> Option<(InstanceId,
         service_uuids: Vec::new(),
     };
 
-    // Require explicit VID/PID match for evdev nodes (never grab generic keyboards).
-    let matched = profiles
-        .iter()
-        .filter(|p| p.match_rule.vid.is_some() && p.match_rule.pid.is_some())
-        .filter_map(|p| {
-            // Ignore BLE-only model_number/service_uuid when matching on evdev alone.
-            let mut relaxed = p.clone();
-            relaxed.match_rule.model_number = None;
-            relaxed.match_rule.service_uuid = None;
-            relaxed.match_score(&fp).map(|score| (score, p))
-        })
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, p)| p)
-        .or_else(|| select_best_profile(profiles, &fp).filter(|p| p.match_rule.vid.is_some()))?;
+    let matched = select_best_evdev_profile(profiles, &fp)?;
 
     let uniq = dev
         .unique_name()
@@ -340,6 +335,112 @@ fn try_grab_device(
     }
 }
 
+/// Pure in-process input pipeline mapping raw `evdev` key codes through `GestureFsm`,
+/// `Learn Mode` suppression, and `User Override` resolution into concrete [`Action`]s.
+struct InputProcessor {
+    instance_id: InstanceId,
+    key_map: HashMap<KeyCode, String>,
+    fsm: GestureFsm,
+    default_bindings: Vec<Binding>,
+    daemon_state: Arc<DaemonState>,
+}
+
+impl InputProcessor {
+    fn new(instance_id: InstanceId, profile: &Profile, daemon_state: Arc<DaemonState>) -> Self {
+        let key_map = profile
+            .input
+            .buttons
+            .iter()
+            .filter_map(|b| KeyCode::from_str(&b.evdev).ok().map(|k| (k, b.id.clone())))
+            .collect();
+        let timing = GestureTiming {
+            double_tap_ms: profile.input.double_tap_ms,
+            hold_ms: profile.input.hold_ms,
+            chord_window_ms: profile.input.chord_window_ms,
+        };
+        let fsm = GestureFsm::new(timing, &profile.input.bindings);
+        Self {
+            instance_id,
+            key_map,
+            fsm,
+            default_bindings: profile.input.bindings.clone(),
+            daemon_state,
+        }
+    }
+
+    fn next_deadline_ms(&self) -> Option<u64> {
+        self.fsm.next_deadline_ms()
+    }
+
+    fn on_key_event(&mut self, code: KeyCode, value: i32, ts_ms: u64) -> Vec<Action> {
+        if value == 2 {
+            return Vec::new(); // ignore kernel auto-repeat
+        }
+        let down = value == 1;
+        let raw_code = format!("{code:?}");
+        let btn_id = self.key_map.get(&code).cloned().unwrap_or_default();
+
+        self.daemon_state.emit_button_event(ButtonEventPayload {
+            instance_id: self.instance_id.as_str().to_owned(),
+            button_id: btn_id.clone(),
+            raw_code,
+            phase: if down { "down".into() } else { "up".into() },
+            gesture: String::new(),
+            target: btn_id.clone(),
+            timestamp_ms: ts_ms,
+        });
+
+        if btn_id.is_empty() {
+            debug!(instance = %self.instance_id, ?code, down, "Unmapped evdev key");
+            return Vec::new();
+        }
+
+        debug!(instance = %self.instance_id, button = %btn_id, down, "Button event");
+        let events = self.fsm.on_button(&btn_id, down, ts_ms);
+        self.resolve_gestures(&events, ts_ms)
+    }
+
+    fn poll_timeouts(&mut self, ts_ms: u64) -> Vec<Action> {
+        let events = self.fsm.poll_timeouts(ts_ms);
+        self.resolve_gestures(&events, ts_ms)
+    }
+
+    fn resolve_gestures(&self, events: &[GestureEvent], timestamp_ms: u64) -> Vec<Action> {
+        let learning = self.daemon_state.is_learning(&self.instance_id);
+        let mut actions = Vec::new();
+        for evt in events {
+            info!(
+                instance = %self.instance_id,
+                target = %evt.target,
+                gesture = ?evt.kind,
+                learning,
+                "Gesture triggered"
+            );
+            self.daemon_state.emit_button_event(ButtonEventPayload {
+                instance_id: self.instance_id.as_str().to_owned(),
+                button_id: evt.target.clone(),
+                raw_code: String::new(),
+                phase: "gesture".into(),
+                gesture: gesture_str(evt.kind).into(),
+                target: evt.target.clone(),
+                timestamp_ms,
+            });
+            if learning {
+                continue;
+            }
+            if let Some(action) = self.daemon_state.resolve_action(
+                &self.instance_id,
+                &evt.target,
+                evt.kind,
+                &self.default_bindings,
+            ) {
+                actions.push(action);
+            }
+        }
+        actions
+    }
+}
+
 async fn run_evdev_device(
     path: PathBuf,
     mut dev: Device,
@@ -352,19 +453,8 @@ async fn run_evdev_device(
     let grabbed = try_grab_device(&mut dev, &profile, &instance_id, &path);
     daemon_state.set_evdev_grabbed(&instance_id, &profile.meta.id, grabbed);
 
-    let key_map: HashMap<KeyCode, String> = profile
-        .input
-        .buttons
-        .iter()
-        .filter_map(|b| KeyCode::from_str(&b.evdev).ok().map(|k| (k, b.id.clone())))
-        .collect();
-
-    let timing = GestureTiming {
-        double_tap_ms: profile.input.double_tap_ms,
-        hold_ms: profile.input.hold_ms,
-        chord_window_ms: profile.input.chord_window_ms,
-    };
-    let mut fsm = GestureFsm::new(timing, &profile.input.bindings);
+    let mut processor =
+        InputProcessor::new(instance_id.clone(), &profile, Arc::clone(&daemon_state));
     let epoch = Instant::now();
 
     let mut stream = match dev.into_event_stream() {
@@ -378,7 +468,7 @@ async fn run_evdev_device(
 
     loop {
         let now_ms = elapsed_ms(epoch);
-        let sleep_dur = fsm
+        let sleep_dur = processor
             .next_deadline_ms()
             .map_or(Duration::from_secs(3600), |deadline| {
                 Duration::from_millis(deadline.saturating_sub(now_ms))
@@ -392,23 +482,19 @@ async fn run_evdev_device(
             }
             () = tokio::time::sleep(sleep_dur) => {
                 let ts = elapsed_ms(epoch);
-                let events = fsm.poll_timeouts(ts);
-                dispatch_gestures(&events, &profile.input.bindings, &instance_id, &daemon_state, ts, uinput.as_ref()).await;
+                for action in processor.poll_timeouts(ts) {
+                    execute_action(&instance_id, &action, &daemon_state, uinput.as_ref()).await;
+                }
             }
             maybe_evt = stream.next_event() => {
                 match maybe_evt {
                     Ok(evt) => {
-                        handle_evdev_event(
-                            evt,
-                            &key_map,
-                            &mut fsm,
-                            epoch,
-                            &profile.input.bindings,
-                            &instance_id,
-                            &daemon_state,
-                            uinput.as_ref(),
-                        )
-                        .await;
+                        if let EventSummary::Key(_, code, val) = evt.destructure() {
+                            let ts = elapsed_ms(epoch);
+                            for action in processor.on_key_event(code, val, ts) {
+                                execute_action(&instance_id, &action, &daemon_state, uinput.as_ref()).await;
+                            }
+                        }
                     }
                     Err(err) => {
                         info!(instance = %instance_id, path = %path.display(), "evdev stream closed: {err}");
@@ -422,48 +508,6 @@ async fn run_evdev_device(
     daemon_state.set_evdev_grabbed(&instance_id, &profile.meta.id, false);
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_evdev_event(
-    evt: InputEvent,
-    key_map: &HashMap<KeyCode, String>,
-    fsm: &mut GestureFsm,
-    epoch: Instant,
-    bindings: &[Binding],
-    instance_id: &InstanceId,
-    daemon_state: &Arc<DaemonState>,
-    uinput: Option<&Arc<Mutex<VirtualDevice>>>,
-) {
-    let EventSummary::Key(_, code, val) = evt.destructure() else {
-        return;
-    };
-    if val == 2 {
-        return; // ignore kernel auto-repeat
-    }
-    let down = val == 1;
-    let ts = elapsed_ms(epoch);
-    let raw_code = format!("{code:?}");
-    let btn_id = key_map.get(&code).cloned().unwrap_or_default();
-
-    daemon_state.emit_button_event(ButtonEventPayload {
-        instance_id: instance_id.as_str().to_owned(),
-        button_id: btn_id.clone(),
-        raw_code,
-        phase: if down { "down".into() } else { "up".into() },
-        gesture: String::new(),
-        target: btn_id.clone(),
-        timestamp_ms: ts,
-    });
-
-    if btn_id.is_empty() {
-        debug!(instance = %instance_id, ?code, down, "Unmapped evdev key");
-        return;
-    }
-
-    debug!(instance = %instance_id, button = %btn_id, down, "Button event");
-    let events = fsm.on_button(&btn_id, down, ts);
-    dispatch_gestures(&events, bindings, instance_id, daemon_state, ts, uinput).await;
-}
-
 fn elapsed_ms(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -473,43 +517,6 @@ const fn gesture_str(kind: GestureKind) -> &'static str {
         GestureKind::Tap => "tap",
         GestureKind::DoubleTap => "double_tap",
         GestureKind::Hold => "hold",
-    }
-}
-
-async fn dispatch_gestures(
-    events: &[GestureEvent],
-    bindings: &[Binding],
-    instance_id: &InstanceId,
-    daemon_state: &Arc<DaemonState>,
-    timestamp_ms: u64,
-    uinput: Option<&Arc<Mutex<VirtualDevice>>>,
-) {
-    let learning = daemon_state.is_learning(instance_id);
-    for evt in events {
-        info!(
-            instance = %instance_id,
-            target = %evt.target,
-            gesture = ?evt.kind,
-            learning,
-            "Gesture triggered"
-        );
-        daemon_state.emit_button_event(ButtonEventPayload {
-            instance_id: instance_id.as_str().to_owned(),
-            button_id: evt.target.clone(),
-            raw_code: String::new(),
-            phase: "gesture".into(),
-            gesture: gesture_str(evt.kind).into(),
-            target: evt.target.clone(),
-            timestamp_ms,
-        });
-        if learning {
-            continue;
-        }
-        if let Some(action) =
-            daemon_state.resolve_action(instance_id, &evt.target, evt.kind, bindings)
-        {
-            execute_action(instance_id, &action, daemon_state, uinput).await;
-        }
     }
 }
 
@@ -662,5 +669,115 @@ mod tests {
         })();
         let _ = std::fs::remove_dir_all(&dir);
         result
+    }
+
+    fn sample_input_profile() -> Result<Profile, String> {
+        let toml = format!(
+            r#"
+schema_version = "{}"
+
+[meta]
+id = "remote.test.input"
+vendor = "Test"
+model = "Input"
+
+[match]
+bus = "bluetooth"
+bustype = "0005"
+vid = "2717"
+pid = "32b8"
+
+[audio]
+transport = {{ kind = "atvv", tx_uuid = "ab5e0002-5a21-4f05-bc7d-af01f617b664", rx_uuid = "ab5e0003-5a21-4f05-bc7d-af01f617b664", ctl_uuid = "ab5e0004-5a21-4f05-bc7d-af01f617b664" }}
+codec = {{ kind = "ima_adpcm", preferred_sample_rate = 16000 }}
+
+[input]
+grab = true
+double_tap_ms = 250
+hold_ms = 400
+chord_window_ms = 80
+
+[[input.buttons]]
+id = "ok"
+evdev = "KEY_ENTER"
+
+[[input.bindings]]
+on = "ok"
+gesture = "tap"
+action = {{ type = "key", keys = ["KEY_SPACE"] }}
+
+[[input.bindings]]
+on = "ok"
+gesture = "hold"
+action = {{ type = "mic", op = "toggle_mute" }}
+"#,
+            vremote_core::CONFIG_SCHEMA_VERSION
+        );
+        Profile::from_toml_str(&toml).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn input_processor_ignores_autorepeat_fires_hold_and_respects_learn_mode_and_overrides()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = vremote_core::store::LocalStore::new(
+            dir.path().join("data"),
+            dir.path().join("config"),
+        );
+        let state = Arc::new(DaemonState::with_store("test", "vremote", store));
+        let id = InstanceId::new(BusType::Bluetooth, "2717", "32b8", "11:22:33");
+        let profile = sample_input_profile()?;
+        let mut proc = InputProcessor::new(id.clone(), &profile, Arc::clone(&state));
+
+        // Auto-repeat (val == 2) produces no actions.
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 2, 10).is_empty());
+
+        // Tap fires default KEY_SPACE action immediately (no double_tap configured).
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 1, 100).is_empty());
+        let tap_actions = proc.on_key_event(KeyCode::KEY_ENTER, 0, 150);
+        assert_eq!(
+            tap_actions,
+            vec![Action::Key {
+                keys: vec!["KEY_SPACE".into()]
+            }]
+        );
+
+        // User Override supersedes profile default.
+        state.set_binding_override(
+            id.as_str(),
+            Binding {
+                on: "ok".into(),
+                gesture: GestureKind::Tap,
+                action: Action::Key {
+                    keys: vec!["KEY_A".into()],
+                },
+            },
+        )?;
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 1, 300).is_empty());
+        let overridden = proc.on_key_event(KeyCode::KEY_ENTER, 0, 350);
+        assert_eq!(
+            overridden,
+            vec![Action::Key {
+                keys: vec!["KEY_A".into()]
+            }]
+        );
+
+        // Hold timeout triggers ToggleMute.
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 1, 1000).is_empty());
+        assert_eq!(proc.next_deadline_ms(), Some(1400));
+        let hold_actions = proc.poll_timeouts(1400);
+        assert_eq!(
+            hold_actions,
+            vec![Action::Mic {
+                op: MicActionOp::ToggleMute
+            }]
+        );
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 0, 1500).is_empty());
+
+        // Learn Mode suppresses action execution while still running GestureFsm.
+        state.set_learn_mode(id.as_str(), true);
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 1, 2000).is_empty());
+        assert!(proc.on_key_event(KeyCode::KEY_ENTER, 0, 2050).is_empty());
+        Ok(())
     }
 }

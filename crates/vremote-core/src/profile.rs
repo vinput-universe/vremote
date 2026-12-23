@@ -444,6 +444,39 @@ impl Profile {
         Some(score)
     }
 
+    /// Compute match specificity for an `evdev`-only node (requiring explicit VID/PID
+    /// and ignoring BLE-only `model_number` / `service_uuid` constraints).
+    pub fn match_score_evdev(&self, fp: &DeviceFingerprint) -> Option<u32> {
+        if self.match_rule.bus != fp.bus
+            || !self.match_rule.bustype.eq_ignore_ascii_case(&fp.bustype)
+        {
+            return None;
+        }
+        let vid = self.match_rule.vid.as_deref()?;
+        let pid = self.match_rule.pid.as_deref()?;
+        if !vid.eq_ignore_ascii_case(&fp.vid) || !pid.eq_ignore_ascii_case(&fp.pid) {
+            return None;
+        }
+        let mut score = 20_u32;
+        if let Some(version) = &self.match_rule.version {
+            if !fp
+                .version
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(version))
+            {
+                return None;
+            }
+            score += 8;
+        }
+        if let Some(name) = &self.match_rule.name {
+            if fp.name.as_deref().is_none_or(|n| n != name) {
+                return None;
+            }
+            score += 4;
+        }
+        Some(score)
+    }
+
     /// Effective gain in dB after applying an optional user instance override.
     pub fn effective_gain_db(&self, user: Option<&InstanceOverride>) -> f32 {
         user.and_then(|o| o.gain_db)
@@ -455,6 +488,19 @@ impl Profile {
         user.and_then(|o| o.bindings.as_deref())
             .unwrap_or(&self.input.bindings)
     }
+}
+
+/// Select the most specific matching profile for an `evdev` input node
+/// (requires explicit VID/PID so generic keyboards are never grabbed).
+pub fn select_best_evdev_profile<'a>(
+    profiles: &'a [Profile],
+    fp: &DeviceFingerprint,
+) -> Option<&'a Profile> {
+    profiles
+        .iter()
+        .filter_map(|p| p.match_score_evdev(fp).map(|score| (score, p)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, p)| p)
 }
 
 /// Select the most specific matching profile for a discovered device.

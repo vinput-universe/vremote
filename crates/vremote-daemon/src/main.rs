@@ -1,7 +1,6 @@
 //! Background daemon managing Bluetooth/USB remotes, PipeWire virtual mic,
 //! evdev/uinput gesture translation, and the `org.vremote.Daemon` D-Bus service.
 
-mod async_fd;
 mod atvv;
 mod dbus_server;
 mod input;
