@@ -51,11 +51,6 @@ pub struct GuiI18n {
 }
 
 impl GuiI18n {
-    /// Load both app and registry catalogs for `locale` from default XDG directories.
-    pub fn load(locale: AppLocale) -> Self {
-        Self::load_from_store(locale, &LocalStore::from_xdg())
-    }
-
     /// Load both app and registry catalogs for `locale` from an explicit [`LocalStore`].
     pub fn load_from_store(locale: AppLocale, store: &LocalStore) -> Self {
         let mut app = I18nCatalog::new();

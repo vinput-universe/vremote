@@ -35,9 +35,9 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 use crate::accessibility::build_tree_update;
 use crate::dbus_bridge::{DbusBridge, GuiBackendEvent};
 use crate::raw_key_capture::{CaptureUpdate, start_raw_capture};
-use crate::renderer::{ControlRole, CpuRenderer, FrameLayout, present_pixmap_to_xrgb};
+use crate::renderer::{CpuRenderer, FrameLayout, present_pixmap_to_xrgb};
 use crate::service::{ServiceAction, ServiceStatus};
-use crate::state::{ControlId, GuiState, StateEffect};
+use crate::state::{ControlId, GuiState, PointerCursor, StateEffect};
 use crate::svg_remote::{RenderedRemoteLayout, parse_and_render_svg};
 
 const INITIAL_WIDTH: f64 = 840.0;
@@ -156,7 +156,7 @@ impl VremoteGuiApp {
                 StateEffect::SendCommand(cmd) => self.bridge.send(cmd),
                 StateEffect::RequestService(action) => {
                     if !self.bridge.service(action) {
-                        self.state.service_status = Some(ServiceStatus::Unavailable);
+                        self.state.mark_service_unavailable();
                     }
                 }
                 StateEffect::StartRawCapture => self.start_capture(),
@@ -224,55 +224,15 @@ impl VremoteGuiApp {
     }
 
     fn update_hover(&mut self, lx: f32, ly: f32) -> bool {
-        let mut new_btn = None;
-        if !self.state.is_recording()
-            && let Some(canvas) = self.frame_layout.svg_canvas
-            && canvas.contains(lx, ly)
-            && canvas.w > 0.0
-            && canvas.h > 0.0
-            && let Some(remote) = self.state.active_layout()
-        {
-            let nx = (lx - canvas.x) / canvas.w;
-            let ny = (ly - canvas.y) / canvas.h;
-            new_btn = remote.hit_test(nx, ny).map(str::to_owned);
-        }
-
-        let new_ctrl = if new_btn.is_some() {
-            None
-        } else {
-            self.frame_layout
-                .hit_control(lx, ly)
-                .filter(|id| !matches!(id, ControlId::RemoteButton(_)))
-                .cloned()
-        };
-
-        let changed =
-            self.state.hovered_button != new_btn || self.state.hovered_control != new_ctrl;
-        self.state.hovered_button = new_btn;
-        self.state.hovered_control = new_ctrl;
-
+        let (changed, cursor) = self.state.on_pointer_move(&self.frame_layout, lx, ly);
         if let Some(host) = &self.host {
-            let icon = if self.state.hovered_button.is_some() {
-                CursorIcon::Pointer
-            } else if let Some(ctrl) = &self.state.hovered_control {
-                let role = self
-                    .frame_layout
-                    .controls
-                    .iter()
-                    .rev()
-                    .find(|c| &c.id == ctrl)
-                    .map(|c| c.role);
-                match role {
-                    Some(ControlRole::TextInput) => CursorIcon::Text,
-                    Some(_) => CursorIcon::Pointer,
-                    None => CursorIcon::Default,
-                }
-            } else {
-                CursorIcon::Default
+            let icon = match cursor {
+                PointerCursor::Default => CursorIcon::Default,
+                PointerCursor::Pointer => CursorIcon::Pointer,
+                PointerCursor::Text => CursorIcon::Text,
             };
             host.window.set_cursor(icon);
         }
-
         changed
     }
 
@@ -280,53 +240,23 @@ impl VremoteGuiApp {
         let Some((lx, ly)) = self.cursor_logical else {
             return;
         };
-
-        if self.state.is_recording() {
-            let hit = self
-                .frame_layout
-                .hit_control(lx, ly)
-                .cloned()
-                .unwrap_or(ControlId::CaptureBackdrop);
-            let (changed, effects) = self.state.activate_control(&hit);
-            self.run_effects(effects);
-            if changed {
-                self.request_redraw();
-            }
-            return;
+        let (changed, effects) = self.state.on_pointer_click(&self.frame_layout, lx, ly);
+        self.run_effects(effects);
+        if changed {
+            self.request_redraw();
         }
+    }
 
-        // Exact pixel-accurate hit test for SVG remote buttons.
-        if let Some(canvas) = self.frame_layout.svg_canvas
-            && canvas.contains(lx, ly)
-            && canvas.w > 0.0
-            && canvas.h > 0.0
-            && let Some(remote) = self.state.active_layout()
-        {
-            let nx = (lx - canvas.x) / canvas.w;
-            let ny = (ly - canvas.y) / canvas.h;
-            if let Some(btn_id) = remote.hit_test(nx, ny).map(str::to_owned) {
-                let (changed, effects) = self
-                    .state
-                    .activate_control(&ControlId::RemoteButton(btn_id));
-                self.run_effects(effects);
-                if changed {
-                    self.request_redraw();
-                }
-                return;
-            }
-        }
-
-        if let Some(ctrl) = self
-            .frame_layout
-            .hit_control(lx, ly)
-            .filter(|id| !matches!(id, ControlId::RemoteButton(_)))
-            .cloned()
-        {
-            let (changed, effects) = self.state.activate_control(&ctrl);
-            self.run_effects(effects);
-            if changed {
-                self.request_redraw();
-            }
+    fn sync_a11y(&mut self) {
+        if let Some(host) = self.host.as_mut() {
+            let state_ref = &self.state;
+            let layout_ref = &self.frame_layout;
+            let map_ref = &mut self.a11y_map;
+            host.a11y.update_if_active(|| {
+                let (update, id_map) = build_tree_update(state_ref, layout_ref);
+                *map_ref = id_map;
+                update
+            });
         }
     }
 
@@ -388,17 +318,9 @@ impl VremoteGuiApp {
 
     fn handle_ime(&mut self, ime: Ime) {
         let changed = match ime {
-            Ime::Preedit(text, _) => {
-                let next = (!text.is_empty()).then_some(text);
-                if self.state.ime_preedit == next {
-                    false
-                } else {
-                    self.state.ime_preedit = next;
-                    true
-                }
-            }
+            Ime::Preedit(text, _) => self.state.on_ime_preedit(text),
             Ime::Commit(text) => self.state.handle_text_input(&text),
-            Ime::Disabled => self.state.ime_preedit.take().is_some(),
+            Ime::Disabled => self.state.on_ime_disabled(),
             Ime::Enabled => false,
         };
         if changed {
@@ -441,15 +363,7 @@ impl VremoteGuiApp {
             let _ = buffer.present();
         }
 
-        let state_ref = &self.state;
-        let layout_ref = &self.frame_layout;
-        let map_ref = &mut self.a11y_map;
-        host.a11y.update_if_active(|| {
-            let (update, id_map) = build_tree_update(state_ref, layout_ref);
-            *map_ref = id_map;
-            update
-        });
-
+        self.sync_a11y();
         self.sync_ime_state();
     }
 }
@@ -466,7 +380,7 @@ impl ApplicationHandler<UserEvent> for VremoteGuiApp {
         if self.host.is_some() {
             return;
         }
-        let title = self.state.i18n.t("app.title").to_owned();
+        let title = self.state.window_title();
         let mut attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
@@ -531,18 +445,7 @@ impl ApplicationHandler<UserEvent> for VremoteGuiApp {
                 }
             }
             UserEvent::Accesskit(a11y_evt) => match a11y_evt.window_event {
-                A11yWindowEvent::InitialTreeRequested => {
-                    if let Some(host) = self.host.as_mut() {
-                        let state_ref = &self.state;
-                        let layout_ref = &self.frame_layout;
-                        let map_ref = &mut self.a11y_map;
-                        host.a11y.update_if_active(|| {
-                            let (update, id_map) = build_tree_update(state_ref, layout_ref);
-                            *map_ref = id_map;
-                            update
-                        });
-                    }
-                }
+                A11yWindowEvent::InitialTreeRequested => self.sync_a11y(),
                 A11yWindowEvent::ActionRequested(req) => {
                     if let Some(ctrl) = self.a11y_map.get(&req.target_node).cloned() {
                         match req.action {
@@ -553,8 +456,7 @@ impl ApplicationHandler<UserEvent> for VremoteGuiApp {
                                     self.request_redraw();
                                 }
                             }
-                            AkAction::Focus => {
-                                self.state.focused_control = Some(ctrl);
+                            AkAction::Focus if self.state.on_a11y_focus(ctrl) => {
                                 self.request_redraw();
                             }
                             _ => {}
@@ -606,9 +508,7 @@ impl ApplicationHandler<UserEvent> for VremoteGuiApp {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_logical = None;
-                let changed = self.state.hovered_button.take().is_some()
-                    || self.state.hovered_control.take().is_some();
-                if changed {
+                if self.state.on_pointer_leave() {
                     self.request_redraw();
                 }
             }

@@ -98,3 +98,54 @@ pub fn build_tree_update(
     };
     (update, id_map)
 }
+
+#[cfg(test)]
+mod tests {
+    use resvg::tiny_skia::Pixmap;
+    use vremote_core::store::LocalStore;
+
+    use super::*;
+    use crate::renderer::CpuRenderer;
+    use crate::service::ServiceStatus;
+    use crate::svg_remote::parse_and_render_svg;
+
+    #[test]
+    fn builds_scaled_a11y_tree_and_routes_pointer_and_focus_interactions() {
+        let store = LocalStore::new("/nonexistent/vremote-data", "/nonexistent/vremote-cfg");
+        let mut state = GuiState::with_store(Some(ServiceStatus::Unavailable), store);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="200"><circle id="btn-ok" cx="50" cy="100" r="30"/></svg>"#;
+        let svg_layout = parse_and_render_svg(svg);
+        assert!(state.finish_layout_job("remote.xiaomi.rc001_ms".into(), 0, svg_layout));
+
+        let mut renderer = CpuRenderer::new();
+        let Some(mut pixmap) = Pixmap::new(1680, 1160) else {
+            return;
+        };
+        let frame = renderer.render(&mut pixmap, &state, 2.0);
+        let (tree, id_map) = build_tree_update(&state, &frame);
+        assert!(id_map.values().any(|c| *c == ControlId::LangToggle));
+        assert!(
+            id_map
+                .values()
+                .any(|c| *c == ControlId::RemoteButton("ok".into()))
+        );
+        assert_eq!(tree.focus, ROOT_NODE_ID);
+
+        // Clicking inside the SVG canvas selects btn-ok via the unified hit resolver.
+        if let Some(canvas) = frame.svg_canvas {
+            let cx = canvas.x + canvas.w * 0.5;
+            let cy = canvas.y + canvas.h * 0.5;
+            let (changed, _) = state.on_pointer_click(&frame, cx, cy);
+            assert!(changed);
+            assert_eq!(state.selected_button, "ok");
+        }
+
+        // Focusing a control via AccessKit updates tree.focus.
+        assert!(state.on_a11y_focus(ControlId::LangToggle));
+        let (focused_tree, _) = build_tree_update(&state, &frame);
+        assert_eq!(
+            focused_tree.focus,
+            node_id_for_control(&ControlId::LangToggle)
+        );
+    }
+}

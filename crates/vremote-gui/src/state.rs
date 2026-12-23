@@ -12,6 +12,7 @@ use crate::app_i18n::{AppLocale, GuiI18n};
 use crate::dbus_bridge::{GuiBackendEvent, GuiCommand};
 use crate::keymap::format_evdev_keys;
 use crate::raw_key_capture::CaptureUpdate;
+use crate::renderer::{ControlRole, FrameLayout};
 use crate::service::{ServiceAction, ServiceStatus};
 use crate::svg_remote::{RemoteLayout, RenderedRemoteLayout};
 
@@ -58,6 +59,14 @@ pub enum ControlId {
     LibraryProfile(String),
     CaptureBackdrop,
     CaptureCancel,
+}
+
+/// Pointer cursor hint returned by `GuiState::on_pointer_move`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerCursor {
+    Default,
+    Pointer,
+    Text,
 }
 
 /// Side effects requested by state transitions for the event loop to execute.
@@ -153,10 +162,6 @@ pub struct CachedLibrary {
 }
 
 impl CachedLibrary {
-    pub fn load() -> Result<Self, String> {
-        Self::load_from_store(&LocalStore::from_xdg())
-    }
-
     pub fn load_from_store(store: &LocalStore) -> Result<Self, String> {
         let items = store.load_profiles()?;
         let mut library = Self::default();
@@ -177,45 +182,51 @@ impl CachedLibrary {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct GuiState {
-    pub i18n: GuiI18n,
-    pub daemon_online: bool,
-    pub service_status: Option<ServiceStatus>,
-    pub vinput_sync: bool,
-    pub instances: Vec<RemoteInstanceInfo>,
-    pub selected_instance_idx: usize,
-    pub selected_button: String,
-    pub hovered_button: Option<String>,
-    pub hovered_control: Option<ControlId>,
-    pub focused_control: Option<ControlId>,
-    pub pressed_buttons: HashSet<String>,
-    pub audio_active: bool,
-    pub audio_rms_db: f64,
-    pub last_meter_notify: Option<Instant>,
-    pub library: CachedLibrary,
-    pub library_error: Option<String>,
-    pub binding_errors: HashSet<String>,
-    pub rendered_layouts: BTreeMap<String, Arc<RenderedRemoteLayout>>,
-    pub pending_layouts: HashSet<String>,
-    pub failed_layouts: HashSet<String>,
-    pub layout_generation: u64,
-    pub overrides: BTreeMap<String, Vec<Binding>>,
-    pub editor: Option<BindingEditorState>,
-    pub show_library: bool,
-    pub library_query: String,
-    pub ime_preedit: Option<String>,
-    pub syncing_registry: bool,
+    store: LocalStore,
+    pub(crate) i18n: GuiI18n,
+    pub(crate) daemon_online: bool,
+    pub(crate) service_status: Option<ServiceStatus>,
+    pub(crate) vinput_sync: bool,
+    pub(crate) instances: Vec<RemoteInstanceInfo>,
+    pub(crate) selected_instance_idx: usize,
+    pub(crate) selected_button: String,
+    pub(crate) hovered_button: Option<String>,
+    pub(crate) hovered_control: Option<ControlId>,
+    pub(crate) focused_control: Option<ControlId>,
+    pub(crate) pressed_buttons: HashSet<String>,
+    pub(crate) audio_active: bool,
+    pub(crate) audio_rms_db: f64,
+    last_meter_notify: Option<Instant>,
+    pub(crate) library: CachedLibrary,
+    pub(crate) library_error: Option<String>,
+    pub(crate) binding_errors: HashSet<String>,
+    rendered_layouts: BTreeMap<String, Arc<RenderedRemoteLayout>>,
+    pending_layouts: HashSet<String>,
+    failed_layouts: HashSet<String>,
+    layout_generation: u64,
+    overrides: BTreeMap<String, Vec<Binding>>,
+    pub(crate) editor: Option<BindingEditorState>,
+    pub(crate) show_library: bool,
+    pub(crate) library_query: String,
+    pub(crate) ime_preedit: Option<String>,
+    pub(crate) syncing_registry: bool,
 }
 
 impl GuiState {
     pub fn new(initial_service_status: Option<ServiceStatus>) -> Self {
+        Self::with_store(initial_service_status, LocalStore::from_xdg())
+    }
+
+    pub fn with_store(initial_service_status: Option<ServiceStatus>, store: LocalStore) -> Self {
         let locale = AppLocale::detect();
-        let i18n = GuiI18n::load(locale);
-        let (library, library_error) = match CachedLibrary::load() {
+        let i18n = GuiI18n::load_from_store(locale, &store);
+        let (library, library_error) = match CachedLibrary::load_from_store(&store) {
             Ok(cache) => (cache, None),
             Err(err) => (CachedLibrary::default(), Some(err)),
         };
 
         Self {
+            store,
             i18n,
             daemon_online: false,
             service_status: initial_service_status,
@@ -243,6 +254,122 @@ impl GuiState {
             library_query: String::new(),
             ime_preedit: None,
             syncing_registry: false,
+        }
+    }
+
+    pub fn window_title(&self) -> String {
+        self.i18n.t("app.title").to_owned()
+    }
+
+    pub fn mark_service_unavailable(&mut self) {
+        self.service_status = Some(ServiceStatus::Unavailable);
+    }
+
+    /// Unified hit-test across capture modal, `Layout SVG` masks, and UI controls.
+    pub fn hit_target(&self, layout: &FrameLayout, lx: f32, ly: f32) -> Option<ControlId> {
+        if self.is_recording() {
+            return Some(
+                layout
+                    .hit_control(lx, ly)
+                    .cloned()
+                    .unwrap_or(ControlId::CaptureBackdrop),
+            );
+        }
+        if let Some(canvas) = layout.svg_canvas
+            && canvas.contains(lx, ly)
+            && canvas.w > 0.0
+            && canvas.h > 0.0
+            && let Some(remote) = self.active_layout()
+        {
+            let nx = (lx - canvas.x) / canvas.w;
+            let ny = (ly - canvas.y) / canvas.h;
+            if let Some(btn_id) = remote.hit_test(nx, ny) {
+                return Some(ControlId::RemoteButton(btn_id.to_owned()));
+            }
+        }
+        layout
+            .hit_control(lx, ly)
+            .filter(|id| !matches!(id, ControlId::RemoteButton(_)))
+            .cloned()
+    }
+
+    /// Update hover state from a logical pointer coordinate and return `(changed, cursor)`.
+    pub fn on_pointer_move(
+        &mut self,
+        layout: &FrameLayout,
+        lx: f32,
+        ly: f32,
+    ) -> (bool, PointerCursor) {
+        let hit = if self.is_recording() {
+            layout.hit_control(lx, ly).cloned()
+        } else {
+            self.hit_target(layout, lx, ly)
+        };
+        let (new_btn, new_ctrl) = match hit {
+            Some(ControlId::RemoteButton(id)) => (Some(id), None),
+            other => (None, other),
+        };
+        let changed = self.hovered_button != new_btn || self.hovered_control != new_ctrl;
+        self.hovered_button = new_btn;
+        self.hovered_control = new_ctrl;
+
+        let cursor = if self.hovered_button.is_some() {
+            PointerCursor::Pointer
+        } else if let Some(ctrl) = &self.hovered_control {
+            match layout
+                .controls
+                .iter()
+                .rev()
+                .find(|c| &c.id == ctrl)
+                .map(|c| c.role)
+            {
+                Some(ControlRole::TextInput) => PointerCursor::Text,
+                Some(_) => PointerCursor::Pointer,
+                None => PointerCursor::Default,
+            }
+        } else {
+            PointerCursor::Default
+        };
+        (changed, cursor)
+    }
+
+    pub fn on_pointer_leave(&mut self) -> bool {
+        self.hovered_button.take().is_some() || self.hovered_control.take().is_some()
+    }
+
+    pub fn on_pointer_click(
+        &mut self,
+        layout: &FrameLayout,
+        lx: f32,
+        ly: f32,
+    ) -> (bool, Vec<StateEffect>) {
+        if let Some(target) = self.hit_target(layout, lx, ly) {
+            self.activate_control(&target)
+        } else {
+            (false, Vec::new())
+        }
+    }
+
+    pub fn on_ime_preedit(&mut self, text: String) -> bool {
+        let next = (!text.is_empty()).then_some(text);
+        if self.ime_preedit == next {
+            false
+        } else {
+            self.ime_preedit = next;
+            true
+        }
+    }
+
+    pub fn on_ime_disabled(&mut self) -> bool {
+        self.ime_preedit.take().is_some()
+    }
+
+    pub fn on_a11y_focus(&mut self, ctrl: ControlId) -> bool {
+        if self.focused_control.as_ref() == Some(&ctrl) {
+            false
+        } else {
+            self.focused_control = Some(ctrl);
+            true
         }
     }
 
@@ -479,7 +606,7 @@ impl GuiState {
             }
             GuiBackendEvent::RegistrySynced(result) => {
                 self.syncing_registry = false;
-                match result.and_then(|()| CachedLibrary::load()) {
+                match result.and_then(|()| CachedLibrary::load_from_store(&self.store)) {
                     Ok(cache) => self.library = cache,
                     Err(err) => {
                         self.library_error = Some(err);
@@ -487,7 +614,7 @@ impl GuiState {
                     }
                 }
                 self.library_error = None;
-                self.i18n = GuiI18n::load(self.i18n.locale());
+                self.i18n = GuiI18n::load_from_store(self.i18n.locale(), &self.store);
                 self.layout_generation = self.layout_generation.wrapping_add(1);
                 self.rendered_layouts.clear();
                 self.pending_layouts.clear();
@@ -597,7 +724,7 @@ impl GuiState {
             }
             ControlId::LangToggle => {
                 let next = self.i18n.locale().toggled();
-                self.i18n = GuiI18n::load(next);
+                self.i18n = GuiI18n::load_from_store(next, &self.store);
                 effects.push(StateEffect::SetWindowTitle(
                     self.i18n.t("app.title").to_owned(),
                 ));
